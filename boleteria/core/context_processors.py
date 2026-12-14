@@ -28,6 +28,7 @@ def notifications_context(request):
         "is_english": getattr(request, "LANGUAGE_CODE", "es") == "en",
         "show_public_language_selector": show_public_language_selector,
         "enable_google_auth": getattr(settings, "ENABLE_GOOGLE_AUTH", False),
+        "payments_enabled": settings.PAYMENTS_ENABLED,
         "site_social_links": {
             "whatsapp": site_settings.whatsapp_url if site_settings else "",
             "instagram": site_settings.instagram_url if site_settings else "",

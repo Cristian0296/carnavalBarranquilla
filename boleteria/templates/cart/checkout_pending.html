@@ -47,10 +47,12 @@
     {% endif %}
 
     <div class="mt-6 flex flex-wrap gap-3">
+      {% if payments_enabled %}
       <form method="post" action="{% url 'start_stripe_checkout' order.id %}">
         {% csrf_token %}
         <button class="btn-primary" type="submit">{% if is_english %}Retry with Stripe{% else %}Reintentar con Stripe{% endif %}</button>
       </form>
+      {% endif %}
       <a class="btn-neutral !border-[#1F5FBF]/20 !bg-white !text-[#0D2A5C]" href="{% url 'cart_detail' %}">{% if is_english %}Back to cart{% else %}Volver al carrito{% endif %}</a>
       <a class="btn-neutral !border-[#1F5FBF]/20 !bg-white !text-[#0D2A5C]" href="{% url 'event_list' %}">{% if is_english %}Back to events{% else %}Volver a eventos{% endif %}</a>
     </div>

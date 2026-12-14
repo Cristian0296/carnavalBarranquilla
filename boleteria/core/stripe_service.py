@@ -36,6 +36,8 @@ def _build_line_item(order_item, currency):
 
 
 def create_checkout_session(order, success_url, cancel_url):
+    if not settings.PAYMENTS_ENABLED:
+        raise StripeConfigurationError("Los pagos en linea aun no estan disponibles.")
     if not settings.STRIPE_SECRET_KEY:
         raise StripeConfigurationError("Falta configurar STRIPE_SECRET_KEY.")
 
