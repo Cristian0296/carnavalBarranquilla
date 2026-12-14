@@ -28,9 +28,9 @@ que ya estaban en curso.
 | Codigo y migraciones | Repositorio GitHub |
 | Aplicacion Django | VPS de Hostinger |
 | Usuarios, eventos, pedidos y boletas | PostgreSQL en el VPS, accesible solo desde el servidor |
-| Fotos y archivos subidos | Directorio persistente `boleteria/media/` del VPS |
-| Claves y contrasenas | Archivo privado `.env` del VPS |
-| Copias de seguridad | Base y media, con una copia fuera del VPS |
+| Fotos y archivos subidos | `/srv/carnaval-data/media/`, enlazado desde `boleteria/media/` |
+| Claves y contrasenas | `/srv/carnaval-data/.env`, enlazado desde `boleteria/.env` |
+| Copias de seguridad | `/srv/backups/carnaval/`; la copia fuera del VPS queda pendiente |
 
 GitHub no contiene la base de datos ni las imagenes subidas. Las actualizaciones del
 codigo deben conservar ambos. Las migraciones pueden modificar o eliminar datos;
@@ -45,24 +45,44 @@ se deben revisar y respaldar antes de aplicarlas.
    dependencias, revisar/aplicar migraciones, recopilar estaticos y reiniciar el servicio.
 5. Comprobar la portada, inicio de sesion y paginas modificadas.
 
-Hacer merge no despliega por si solo. Se puede automatizar el paso 4 con GitHub Actions
-cuando esten confirmados el VPS, el acceso SSH, las rutas y el servicio de produccion.
-Las credenciales del despliegue van en los secretos del entorno de GitHub.
+El workflow `.github/workflows/deploy.yml` comprueba el checkout y las migraciones en
+pull requests. Al actualizar `master`, repite las comprobaciones y despliega si la
+variable del repositorio `DEPLOY_ENABLED` es `true`. Requiere la variable `VPS_HOST` y
+los secretos `HOSTINGER_SSH_KEY` y `HOSTINGER_KNOWN_HOSTS` del entorno `production`.
+Las acciones estan fijadas a commits concretos. La clave permite ejecutar unicamente
+el script de despliegue con el SHA del commit probado; el servidor exige que coincida
+con el `master` actual. No se ejecutan pruebas contra la base de produccion.
+
+Antes de cada actualizacion se respaldan la base, los archivos subidos y las variables
+privadas. Si falla un paso, el despliegue se detiene y GitHub lo indica; no se restauran
+bases automaticamente. Las migraciones deben ser compatibles con el codigo anterior
+durante el breve intervalo antes de reiniciar el servicio.
 
 ## Estado de preparacion del servidor
 
-La instalacion anterior utilizaba `/srv/carnavalBarranquilla` y el servicio
-`gunicorn-carnaval`. Estas referencias son historicas: comprobar el servidor actual
-antes de usarlas. El dominio por si solo no aloja la aplicacion.
+El nuevo VPS Ubuntu 24.04 utiliza `/srv/carnavalBarranquilla` y el servicio
+`gunicorn-carnaval`. La aplicacion corre como `deploy`; PostgreSQL y Gunicorn solo
+escuchan localmente. Nginx sirve HTTPS, estaticos y archivos subidos.
 
-Antes de la primera publicacion hay que confirmar si existe una base anterior que se
-deba recuperar, o si se importaran los datos locales. No importar una copia local sobre
-una base existente sin revisar su contenido. Transferir tambien `media/` si se usan
-los datos locales. Conservar las claves originales necesarias para validar los QR.
+Se inicializo una base nueva con un administrador, sin importar usuarios, eventos,
+productos ni pedidos locales. `deploy/bootstrap.py` es para la primera instalacion
+en un servidor vacio; no volver a ejecutarlo despues de configurar certificados.
+Las actualizaciones usan `deploy/update.sh`, instalado como comando propiedad de root.
+`deploy/install_automation.py` instala los comandos, la clave restringida y el respaldo
+diario (aproximadamente a las 03:00 de Colombia).
+
+Los respaldos se conservan en el mismo VPS y no se eliminan automaticamente. Hay que
+vigilar el espacio disponible y configurar una copia externa antes de operar ventas.
+Solo los directorios con el marcador `COMPLETE` contienen un respaldo terminado.
 
 Configurar el dominio y HTTPS, `DJANGO_DEBUG=0`, `DJANGO_ALLOWED_HOSTS` y
 `DJANGO_CSRF_TRUSTED_ORIGINS` para el dominio definitivo, y revisar
 `python manage.py check --deploy` antes de publicar.
+
+Con Nginx configurado para sobrescribir `X-Forwarded-Proto`, usar `DJANGO_TRUST_PROXY=1`.
+En produccion Django activa por defecto redireccion HTTPS y cookies seguras. Configurar
+`DJANGO_SECURE_HSTS_SECONDS=3600` inicialmente. No activar HSTS para todos los
+subdominios ni preload sin comprobar antes los otros servicios del dominio.
 
 ## Verificacion local del checkout
 

@@ -135,6 +135,7 @@ WantedBy=multi-user.target
 """)
 write("/etc/nginx/sites-available/carnaval", """server {
     listen 80;
+    listen [::]:80;
     server_name HOSTNAME;
     client_max_body_size 25m;
     location /static/ {
