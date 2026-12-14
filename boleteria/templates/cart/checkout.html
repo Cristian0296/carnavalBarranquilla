@@ -109,14 +109,22 @@
           <p class="mt-2 text-3xl font-black !text-white">USD {{ cart.total_usd }}</p>
         </div>
         <div class="flex flex-col gap-3 sm:items-end">
+          {% if payments_enabled %}
           <form id="checkout-submit-form" method="post" action="{% url 'checkout_cart' %}">
             {% csrf_token %}
             <button id="checkout-submit-button" class="rounded-full bg-[#F5C518] px-6 py-3 font-bold text-[#0D2A5C] shadow-[0_18px_30px_rgba(245,197,24,0.28)]" type="submit">{% if is_english %}Pay now{% else %}Pagar ahora{% endif %}</button>
           </form>
+          {% else %}
+          <span class="rounded-full bg-white/15 px-6 py-3 font-bold">{% if is_english %}Payments coming soon{% else %}Pagos disponibles proximamente{% endif %}</span>
+          {% endif %}
           <a class="text-sm font-semibold text-[#F5D77E]" href="{% url 'cart_detail' %}">{% if is_english %}Back to cart{% else %}Volver al carrito{% endif %}</a>
         </div>
       </div>
+      {% if payments_enabled %}
       <p class="mt-3 text-sm text-slate-100">{% if is_english %}When you continue, we will send you directly to Stripe. QR tickets and pickup codes are issued only after payment is confirmed.{% else %}Al darle a pagar te enviaremos directo a Stripe. Las boletas QR y los codigos de reclamacion se emitiran solo cuando el pago sea confirmado.{% endif %}</p>
+      {% else %}
+      <p class="mt-3 text-sm text-slate-100">{% if is_english %}Online payments are not available yet. You can browse events and products and keep them in your cart.{% else %}Los pagos en linea aun no estan disponibles. Puedes consultar eventos y productos y conservarlos en tu carrito.{% endif %}</p>
+      {% endif %}
     </div>
   </section>
   <div id="payment-loading-overlay" class="payment-loading-overlay" aria-hidden="true">

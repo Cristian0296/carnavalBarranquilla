@@ -439,6 +439,7 @@ class AuthFlowTests(TestCase):
         self.assertFalse(User.objects.filter(username="cliente_contacto_invalido").exists())
 
 
+@override_settings(PAYMENTS_ENABLED=True)
 class EventViewsTests(TestCase):
     def setUp(self):
         now = datetime.now(timezone.utc)
@@ -2302,6 +2303,7 @@ class CartViewsTests(TestCase):
         self.assertContains(response, "Productos en tu carrito")
 
 
+@override_settings(PAYMENTS_ENABLED=True)
 class CheckoutFlowTests(TestCase):
     def setUp(self):
         now = datetime.now(timezone.utc)
@@ -2329,6 +2331,40 @@ class CheckoutFlowTests(TestCase):
             stock_total=10,
             is_active=True,
         )
+    @override_settings(PAYMENTS_ENABLED=False)
+    @patch("core.views.create_checkout_session")
+    def test_disabled_payments_preserve_cart_without_creating_order(self, mocked_session):
+        self.client.force_login(self.user)
+        self.client.post(reverse("add_ticket_to_cart", args=[self.event.pk]), {"quantity": "2"})
+        cart = Cart.objects.get(user=self.user, status=Cart.Status.ACTIVE)
+        before = list(cart.items.values_list("pk", "quantity"))
+
+        response = self.client.post(reverse("checkout_cart"), follow=True)
+
+        self.assertContains(response, "Pagos disponibles proximamente")
+        self.assertNotContains(response, 'id="checkout-submit-button"')
+        self.assertEqual(list(cart.items.values_list("pk", "quantity")), before)
+        self.assertFalse(Order.objects.filter(user=self.user).exists())
+        self.assertFalse(Ticket.objects.exists())
+        mocked_session.assert_not_called()
+
+    @override_settings(PAYMENTS_ENABLED=False)
+    @patch("core.views.create_checkout_session")
+    def test_disabled_payments_block_direct_retry(self, mocked_session):
+        self.client.force_login(self.user)
+        response = self.client.post(reverse("start_stripe_checkout", args=[999999]))
+        self.assertRedirects(response, reverse("checkout_cart"), fetch_redirect_response=False)
+        mocked_session.assert_not_called()
+
+    @override_settings(PAYMENTS_ENABLED=False, STRIPE_SECRET_KEY="test-placeholder")
+    @patch("core.stripe_service._require_stripe_sdk")
+    def test_disabled_payments_block_service_even_with_configured_key(self, mocked_sdk):
+        from .stripe_service import StripeConfigurationError, create_checkout_session
+
+        with self.assertRaises(StripeConfigurationError):
+            create_checkout_session(None, "https://example.com/success", "https://example.com/cancel")
+        mocked_sdk.assert_not_called()
+
     def test_checkout_page_shows_cart_summary(self):
         self.client.login(username="checkout_user", password="StrongPass123!")
         self.client.post(reverse("add_ticket_to_cart", args=[self.event.pk]), {"quantity": "2"})
@@ -4984,6 +5020,7 @@ class ConcurrencyValidationTests(TransactionTestCase):
         self.assertEqual(self.ticket.status, Ticket.Status.USED)
 
 
+@override_settings(PAYMENTS_ENABLED=True)
 class QuickValidationScenariosTests(TestCase):
     def setUp(self):
         now = datetime.now(timezone.utc)

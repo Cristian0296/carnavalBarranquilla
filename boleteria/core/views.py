@@ -2890,6 +2890,14 @@ def clear_cart(request):
 @user_passes_test(lambda user: not user.is_staff)
 def checkout_cart(request):
     english = _is_english_request(request)
+    if request.method == "POST" and not settings.PAYMENTS_ENABLED:
+        messages.info(
+            request,
+            "Online payments are not available yet. Your cart has been saved."
+            if english
+            else "Los pagos en linea aun no estan disponibles. Tu carrito se conserva.",
+        )
+        return redirect("checkout_cart")
     cart = _active_cart_for_user(request.user)
     cart = _sync_cart_event(cart)
     items = list(
@@ -2996,6 +3004,14 @@ def start_stripe_checkout(request, order_id):
         return HttpResponseNotAllowed(["POST"])
 
     english = _is_english_request(request)
+    if not settings.PAYMENTS_ENABLED:
+        messages.info(
+            request,
+            "Online payments are not available yet."
+            if english
+            else "Los pagos en linea aun no estan disponibles.",
+        )
+        return redirect("checkout_cart")
     order = get_object_or_404(
         Order.objects.select_related("event").prefetch_related("items"),
         pk=order_id,
