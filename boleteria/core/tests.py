@@ -4131,6 +4131,7 @@ class AdminEventManagementTests(TestCase):
         self.assertIn(reverse("login"), update_response.url)
 
 
+@override_settings(PASSWORD_HASHERS=["django.contrib.auth.hashers.MD5PasswordHasher"])
 class AdminUserManagementTests(TestCase):
     def setUp(self):
         self.root_admin = User.objects.create_user(
@@ -4215,6 +4216,109 @@ class AdminUserManagementTests(TestCase):
         self.assertNotContains(response, "Hacer admin")
         self.assertNotContains(response, "Dar rol validador")
         self.assertNotContains(response, "Bloquear")
+
+    def test_only_admin_row_has_own_password_action_without_destructive_actions(self):
+        User.objects.exclude(pk=self.root_admin.pk).delete()
+        self.client.force_login(self.root_admin)
+        response = self.client.get(reverse("user_list"))
+        self.assertContains(response, "Cambiar mi contraseña")
+        self.assertContains(response, reverse("change_user_password", args=[self.root_admin.pk]))
+        for action in ["block_user_account", "delete_user", "demote_admin_user"]:
+            self.assertNotContains(response, reverse(action, args=[self.root_admin.pk]))
+
+    def test_staff_does_not_get_an_empty_actions_menu_for_another_admin(self):
+        self.client.force_login(self.admin)
+        response = self.client.get(reverse("user_list"), {"q": self.other_staff.username})
+        self.assertNotContains(response, '<details class="user-actions">')
+
+    def test_root_admin_can_change_customer_and_staff_passwords_without_changing_roles(self):
+        from django.contrib.admin.models import LogEntry
+        self.client.force_login(self.root_admin)
+        password = "NewUserPass784!"
+        for target in [self.customer, self.other_staff, self.admin]:
+            with self.subTest(username=target.username):
+                roles = (target.is_active, target.is_staff, target.is_superuser)
+                response = self.client.post(reverse("change_user_password", args=[target.pk]), {
+                    "new_password1": password, "new_password2": password,
+                })
+                self.assertRedirects(response, reverse("user_list"))
+                target.refresh_from_db()
+                self.assertTrue(target.check_password(password))
+                self.assertEqual((target.is_active, target.is_staff, target.is_superuser), roles)
+                entry = LogEntry.objects.get(object_id=str(target.pk))
+                self.assertEqual(entry.user_id, self.root_admin.pk)
+                self.assertNotIn(password, entry.change_message)
+
+    def test_password_reset_invalidates_the_customers_previous_session(self):
+        from django.test import Client
+        customer_client = Client()
+        customer_client.force_login(self.customer)
+        self.client.force_login(self.root_admin)
+        self.client.post(reverse("change_user_password", args=[self.customer.pk]), {
+            "new_password1": "NewCustomerPass784!", "new_password2": "NewCustomerPass784!",
+        })
+        response = customer_client.get(reverse("edit_profile"))
+        self.assertEqual(response.status_code, 302)
+        self.assertIn(reverse("login"), response.url)
+
+    def test_changing_own_password_requires_current_password_and_keeps_session(self):
+        self.client.force_login(self.root_admin)
+        url = reverse("change_user_password", args=[self.root_admin.pk])
+        data = {"old_password": "wrong", "new_password1": "NewRootPass784!", "new_password2": "NewRootPass784!"}
+        response = self.client.post(url, data)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("old_password", response.context["form"].errors)
+        self.root_admin.refresh_from_db()
+        self.assertTrue(self.root_admin.check_password("StrongPass123!"))
+        data["old_password"] = "StrongPass123!"
+        response = self.client.post(url, data)
+        self.assertRedirects(response, reverse("user_list"))
+        self.root_admin.refresh_from_db()
+        self.assertTrue(self.root_admin.check_password("NewRootPass784!"))
+
+    def test_other_admin_can_change_own_password_but_cannot_reset_other_accounts(self):
+        self.client.force_login(self.admin)
+        data = {"new_password1": "NewAdminPass784!", "new_password2": "NewAdminPass784!"}
+        for target in [self.customer, self.root_admin]:
+            url = reverse("change_user_password", args=[target.pk])
+            self.assertEqual(self.client.get(url).status_code, 403)
+            self.assertEqual(self.client.post(url, data).status_code, 403)
+            target.refresh_from_db()
+            self.assertTrue(target.check_password("StrongPass123!"))
+        data["old_password"] = "StrongPass123!"
+        response = self.client.post(reverse("change_user_password", args=[self.admin.pk]), data)
+        self.assertRedirects(response, reverse("user_list"))
+
+    def test_password_form_rejects_weak_and_mismatching_passwords(self):
+        self.client.force_login(self.root_admin)
+        url = reverse("change_user_password", args=[self.customer.pk])
+        for first, second in [("123", "123"), ("NewUserPass784!", "DifferentPass784!")]:
+            response = self.client.post(url, {"new_password1": first, "new_password2": second})
+            self.assertEqual(response.status_code, 200)
+            self.assertTrue(response.context["form"].errors)
+            self.customer.refresh_from_db()
+            self.assertTrue(self.customer.check_password("StrongPass123!"))
+
+    def test_password_change_requires_staff_and_csrf(self):
+        from django.test import Client
+        url = reverse("change_user_password", args=[self.customer.pk])
+        data = {"new_password1": "NewUserPass784!", "new_password2": "NewUserPass784!"}
+        self.assertEqual(self.client.get(url).status_code, 302)
+        self.client.force_login(self.customer)
+        self.assertEqual(self.client.post(url, data).status_code, 302)
+        csrf_client = Client(enforce_csrf_checks=True)
+        csrf_client.force_login(self.root_admin)
+        self.assertEqual(csrf_client.post(url, data).status_code, 403)
+        self.customer.refresh_from_db()
+        self.assertTrue(self.customer.check_password("StrongPass123!"))
+
+    def test_viewing_password_form_does_not_change_password_and_put_is_rejected(self):
+        self.client.force_login(self.root_admin)
+        url = reverse("change_user_password", args=[self.customer.pk])
+        self.assertEqual(self.client.get(url).status_code, 200)
+        self.assertEqual(self.client.put(url).status_code, 405)
+        self.customer.refresh_from_db()
+        self.assertTrue(self.customer.check_password("StrongPass123!"))
 
     def test_staff_can_create_user_from_user_management(self):
         self.client.login(username="users_admin", password="StrongPass123!")

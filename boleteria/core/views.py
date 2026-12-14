@@ -6,7 +6,11 @@ from urllib.parse import parse_qs, urlparse
 
 from django.conf import settings
 from django.core.cache import cache
+from django.contrib.admin.models import CHANGE, LogEntry
+from django.contrib.auth import update_session_auth_hash
+from django.contrib.auth.forms import PasswordChangeForm, SetPasswordForm
 from django.contrib.auth.models import Group, Permission, User
+from django.contrib.contenttypes.models import ContentType
 from django.core import signing
 from django.core.mail import EmailMultiAlternatives
 from django.core.files.images import get_image_dimensions
@@ -2580,6 +2584,40 @@ def create_user(request):
         return redirect(f"{reverse('create_user')}?created=1")
     created = request.GET.get("created") == "1"
     return render(request, "admin_tools/create_user.html", {"form": form, "created": created})
+
+
+@login_required
+@user_passes_test(lambda user: user.is_staff)
+def change_user_password(request, pk):
+    if request.method not in {"GET", "POST"}:
+        return HttpResponseNotAllowed(["GET", "POST"])
+    is_own_account = request.user.pk == pk
+    if not is_own_account and not _is_root_admin(request.user):
+        return HttpResponseForbidden("Solo la cuenta admin puede cambiar contraseñas de otros usuarios.")
+
+    target_user = get_object_or_404(User, pk=pk)
+    form_class = PasswordChangeForm if is_own_account else SetPasswordForm
+    form = form_class(target_user, request.POST if request.method == "POST" else None)
+    for field in form.fields.values():
+        field.widget.attrs["class"] = "w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-slate-900"
+    if request.method == "POST" and form.is_valid():
+        with transaction.atomic():
+            form.save()
+            LogEntry.objects.create(
+                user_id=request.user.pk,
+                content_type=ContentType.objects.get_for_model(User),
+                object_id=str(target_user.pk),
+                object_repr=target_user.get_username(),
+                action_flag=CHANGE,
+                change_message="Contraseña cambiada desde la gestión de usuarios.",
+            )
+        if is_own_account:
+            update_session_auth_hash(request, target_user)
+        messages.success(request, f"Contraseña de {target_user.username} actualizada correctamente.")
+        return redirect("user_list")
+    return render(request, "admin_tools/change_user_password.html", {
+        "form": form, "target_user": target_user, "is_own_account": is_own_account,
+    })
 
 
 @login_required
