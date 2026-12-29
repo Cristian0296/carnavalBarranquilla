@@ -1,6 +1,7 @@
 ﻿from decimal import Decimal
 from pathlib import Path
 import re
+from datetime import timedelta
 from urllib.parse import parse_qs, urlparse
 
 
@@ -88,6 +89,7 @@ from .stripe_service import (
     StripeWebhookError,
     construct_webhook_event,
     create_checkout_session,
+    retrieve_checkout_session,
 )
 
 MAX_EVENT_IMAGES = 3
@@ -99,6 +101,7 @@ EMAIL_VERIFICATION_SALT = "core.email_verification"
 EMAIL_VERIFICATION_MAX_AGE = 60 * 60 * 24
 EMAIL_VERIFICATION_RESEND_LIMIT = 3
 EMAIL_VERIFICATION_RESEND_WINDOW = 60 * 60
+STRIPE_STOCK_RESERVATION_MINUTES = 35
 
 
 def _is_english_request(request):
@@ -267,14 +270,6 @@ def _can_manage_event_images(user, event):
     return event.created_by_id == user.id
 
 
-def _display_name_for_user(user):
-    try:
-        profile_name = (user.profile.display_name or "").strip()
-    except Exception:
-        profile_name = ""
-    return profile_name or user.username
-
-
 def _user_email_is_verified(user):
     if not user.is_authenticated:
         return False
@@ -335,7 +330,7 @@ def _verification_email_context(request, user):
     )
     return {
         "user": user,
-        "display_name": _display_name_for_user(user),
+        "username": user.username,
         "domain": request.get_host(),
         "protocol": "https" if request.is_secure() else "http",
         "confirmation_url": confirmation_url,
@@ -389,7 +384,7 @@ def _ticket_validation_info(ticket):
     )
     return {
         "title": ticket.event.title,
-        "buyer_name": _display_name_for_user(buyer),
+        "buyer_name": buyer.username,
         "start_at": ticket.event.datetime,
         "draw_at": ticket.event.end_datetime or ticket.event.datetime,
         "ticket_number": ticket.raffle_number_display or str(ticket.ticket_uuid),
@@ -686,6 +681,79 @@ def _ensure_cart_event(cart, event):
     return True
 
 
+def _reserved_quantity(item_type, field_name, resource_id, *, exclude_order_id=None):
+    reservations = OrderItem.objects.filter(
+        item_type=item_type,
+        **{field_name: resource_id},
+        order__status=Order.Status.PENDING,
+        order__stock_reserved_until__isnull=False,
+    )
+    if exclude_order_id is not None:
+        reservations = reservations.exclude(order_id=exclude_order_id)
+    return reservations.aggregate(total=Sum("quantity"))["total"] or 0
+
+
+def _reconcile_expired_checkout_order(order):
+    if not order.stock_reserved_until or order.stock_reserved_until > timezone.now():
+        return "active"
+    if not order.stripe_checkout_session_id:
+        return "unknown"
+    try:
+        session = retrieve_checkout_session(order.stripe_checkout_session_id)
+    except Exception:
+        return "unknown"
+    status = session.get("status")
+    if status == "expired" and order.status == Order.Status.PENDING:
+        order.status = Order.Status.CANCELED
+        order.payment_status_detail = "checkout_session_expired"
+        order.stock_reserved_until = None
+        order.save(update_fields=["status", "payment_status_detail", "stock_reserved_until"])
+    return status or "unknown"
+
+
+def _reconcile_expired_checkout_reservations(event):
+    expired_orders = Order.objects.select_for_update().filter(
+        event=event, status=Order.Status.PENDING,
+        stock_reserved_until__lte=timezone.now(),
+    ).exclude(payment_status_detail="paid_fulfillment_failed").order_by("id")
+    for order in expired_orders:
+        _reconcile_expired_checkout_order(order)
+
+
+def _order_has_available_stock(order, *, english=False):
+    for item in order.items.order_by("item_type", "product_variant_id", "ticket_type_id", "id"):
+        if item.item_type == OrderItem.ItemType.PRODUCT:
+            variant = ProductVariant.objects.select_for_update().select_related("product").get(pk=item.product_variant_id)
+            remaining = variant.remaining_stock - _reserved_quantity(
+                OrderItem.ItemType.PRODUCT, "product_variant_id", variant.pk,
+                exclude_order_id=order.pk,
+            )
+            if not variant.is_active or not variant.product.is_active or item.quantity > remaining:
+                return "Not enough product stock is available." if english else "No hay suficiente stock del producto."
+        else:
+            ticket_type = EventTicketType.objects.select_for_update().get(pk=item.ticket_type_id)
+            remaining = ticket_type.remaining_tickets_count - _reserved_quantity(
+                OrderItem.ItemType.TICKET, "ticket_type_id", ticket_type.pk,
+                exclude_order_id=order.pk,
+            )
+            if not ticket_type.is_active or item.quantity > remaining:
+                return "Not enough tickets are available." if english else "No hay suficientes boletas disponibles."
+    return None
+
+
+def _active_checkout_for_cart(user, event, cart_items):
+    expected = sorted((item.item_type, item.ticket_type_id, item.product_variant_id, item.quantity) for item in cart_items)
+    candidates = Order.objects.filter(
+        user=user, event=event, status=Order.Status.PENDING,
+        stock_reserved_until__gt=timezone.now(),
+    ).exclude(stripe_checkout_url="").prefetch_related("items").order_by("-created_at", "-id")
+    for order in candidates:
+        actual = sorted((item.item_type, item.ticket_type_id, item.product_variant_id, item.quantity) for item in order.items.all())
+        if actual == expected:
+            return order
+    return None
+
+
 def _build_checkout_snapshot(items, event, english=False):
     total_quantity = 0
     total_usd = Decimal("0.00")
@@ -716,7 +784,10 @@ def _build_checkout_snapshot(items, event, english=False):
                         else f'El producto "{product_variant.product.name}" ya no esta disponible.'
                     )
                 }
-            if item.quantity > product_variant.remaining_stock:
+            available = product_variant.remaining_stock - _reserved_quantity(
+                OrderItem.ItemType.PRODUCT, "product_variant_id", product_variant.pk,
+            )
+            if item.quantity > available:
                 return {
                     "error": (
                         f'Not enough stock is available for "{product_variant.product.name} - {product_variant.name}".'
@@ -737,7 +808,10 @@ def _build_checkout_snapshot(items, event, english=False):
                         else f'La boleta "{ticket_type.name}" ya no esta disponible.'
                     )
                 }
-            if item.quantity > ticket_type.remaining_tickets_count:
+            available = ticket_type.remaining_tickets_count - _reserved_quantity(
+                OrderItem.ItemType.TICKET, "ticket_type_id", ticket_type.pk,
+            )
+            if item.quantity > available:
                 return {
                     "error": (
                         f'Not enough "{ticket_type.name}" tickets are available.'
@@ -799,6 +873,7 @@ def _get_or_create_pending_order_from_snapshot(user, snapshot):
             user=user,
             event=snapshot["event"],
             status=Order.Status.PENDING,
+            stripe_checkout_session_id="",
         )
         .order_by("-created_at", "-id")
         .first()
@@ -818,6 +893,8 @@ def _get_or_create_pending_order_from_snapshot(user, snapshot):
     pending_order.payment_provider = ""
     pending_order.payment_status_detail = "pending_gateway_checkout"
     pending_order.stripe_checkout_session_id = ""
+    pending_order.stripe_checkout_url = ""
+    pending_order.stock_reserved_until = None
     pending_order.stripe_payment_intent_id = ""
     pending_order.payment_confirmed_at = None
     pending_order.save(
@@ -829,6 +906,8 @@ def _get_or_create_pending_order_from_snapshot(user, snapshot):
             "payment_provider",
             "payment_status_detail",
             "stripe_checkout_session_id",
+            "stripe_checkout_url",
+            "stock_reserved_until",
             "stripe_payment_intent_id",
             "payment_confirmed_at",
         ]
@@ -1026,7 +1105,7 @@ def _preview_ticket_transfer(owner, ticket, target_email, selected_event_id, eng
         {
             "mode": "confirm",
             "recipient_id": recipient.pk,
-            "recipient_name": _display_name_for_user(recipient),
+            "recipient_name": recipient.username,
             "recipient_email": recipient.email,
             "ticket_type_name": ticket_type_label,
             "transfer_token": signing.dumps(
@@ -1181,9 +1260,9 @@ def _confirm_ticket_transfer(owner, ticket_id, transfer_token, english=False):
         link,
     )
     return True, (
-        f'The ticket {transferred_ticket_type} #{ticket.raffle_number_display} was transferred to {_display_name_for_user(recipient)}.'
+        f'The ticket {transferred_ticket_type} #{ticket.raffle_number_display} was transferred to {recipient.username}.'
         if english
-        else f'La boleta {transferred_ticket_type} #{ticket.raffle_number_display} fue transferida a {_display_name_for_user(recipient)}.'
+        else f'La boleta {transferred_ticket_type} #{ticket.raffle_number_display} fue transferida a {recipient.username}.'
     )
 
 
@@ -1247,20 +1326,16 @@ class HomeView(TemplateView):
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
-        display_name = ""
+        username = ""
         home_role = ""
         home_photo_url = ""
         user = self.request.user
         if user.is_authenticated:
             try:
-                profile_name = (user.profile.display_name or "").strip()
-            except Exception:
-                profile_name = ""
-            try:
                 home_photo_url = user.profile.photo.url if user.profile.photo else ""
             except Exception:
                 home_photo_url = ""
-            display_name = profile_name or user.username
+            username = user.username
             if user.is_staff:
                 home_role = "Administrator"
             elif user.has_perm("core.can_validate_tickets"):
@@ -1292,7 +1367,7 @@ class HomeView(TemplateView):
             .order_by("-created_at", "-id")[:2]
         )
         context["home_video_embed_url"] = _youtube_embed_url(_site_settings().home_video_url)
-        context["home_display_name"] = display_name
+        context["home_username"] = username
         context["home_role"] = home_role
         context["home_photo_url"] = home_photo_url
         return context
@@ -2279,7 +2354,7 @@ def report_review(request, event_pk, review_pk):
         report.save(update_fields=["status", "handled_by", "handled_at"])
         should_notify_admins = True
     if should_notify_admins:
-        reporter_name = _display_name_for_user(request.user)
+        reporter_name = request.user.username
         reports_link = reverse("review_reports_list")
         admins = User.objects.filter(is_staff=True)
         notifications = [
@@ -2994,6 +3069,19 @@ def checkout_cart(request):
                             )
                         messages.error(request, purchase_block_reason)
                         return redirect("cart_detail")
+                _reconcile_expired_checkout_reservations(event)
+
+                if Order.objects.filter(
+                    user=request.user, event=event, status=Order.Status.PENDING,
+                    payment_status_detail="paid_fulfillment_failed",
+                ).exists():
+                    messages.error(request, "Hay un pago confirmado pendiente de revisión. Contacta al equipo antes de intentar pagar otra vez.")
+                    return redirect("cart_detail")
+
+                active_checkout = _active_checkout_for_cart(request.user, event, items)
+                if active_checkout is not None:
+                    return redirect(active_checkout.stripe_checkout_url, permanent=False)
+
                 snapshot = _build_checkout_snapshot(items, event, english=english)
                 if snapshot.get("error"):
                     messages.error(request, snapshot["error"])
@@ -3065,12 +3153,35 @@ def start_stripe_checkout(request, order_id):
         )
         return redirect("cart_detail")
 
-    stripe_redirect = _redirect_order_to_stripe_checkout(
-        request,
-        order,
-    )
-    if stripe_redirect is not None:
-        return stripe_redirect
+    with transaction.atomic():
+        order = Order.objects.select_for_update().get(pk=order.pk)
+        if order.status != Order.Status.PENDING:
+            messages.error(request, "Esta orden ya no está disponible para iniciar pago.")
+            return redirect("cart_detail")
+        if order.payment_status_detail == "paid_fulfillment_failed":
+            messages.error(request, "Este pago ya fue confirmado y requiere revisión manual.")
+            return redirect("cart_detail")
+        if order.stock_reserved_until and order.stock_reserved_until > timezone.now():
+            if order.stripe_checkout_url:
+                return redirect(order.stripe_checkout_url, permanent=False)
+            messages.error(request, "Ya existe una sesión de pago para esta orden.")
+            return redirect("checkout_cart")
+        if order.stripe_checkout_session_id:
+            session_status = _reconcile_expired_checkout_order(order)
+            if session_status == "expired":
+                messages.info(request, "La sesión anterior expiró. Inicia una nueva compra desde el carrito.")
+                return redirect("checkout_cart")
+            if session_status == "open" and order.stripe_checkout_url:
+                return redirect(order.stripe_checkout_url, permanent=False)
+            messages.error(request, "Estamos confirmando el estado del pago anterior. Intenta de nuevo más tarde.")
+            return redirect("cart_detail")
+        stock_error = _order_has_available_stock(order, english=english)
+        if stock_error:
+            messages.error(request, stock_error)
+            return redirect("cart_detail")
+        stripe_redirect = _redirect_order_to_stripe_checkout(request, order)
+        if stripe_redirect is not None:
+            return stripe_redirect
     return redirect("checkout_cart")
 
 
@@ -3136,9 +3247,10 @@ def _build_stripe_checkout_urls(request, order):
 
 def _redirect_order_to_stripe_checkout(request, order):
     success_url, cancel_url = _build_stripe_checkout_urls(request, order)
+    reserved_until = timezone.now() + timedelta(minutes=STRIPE_STOCK_RESERVATION_MINUTES)
 
     try:
-        session = create_checkout_session(order, success_url, cancel_url)
+        session = create_checkout_session(order, success_url, cancel_url, expires_at=reserved_until)
     except StripeConfigurationError as exc:
         messages.error(request, str(exc))
         return None
@@ -3149,11 +3261,15 @@ def _redirect_order_to_stripe_checkout(request, order):
     order.payment_provider = "stripe"
     order.payment_status_detail = "checkout_session_created"
     order.stripe_checkout_session_id = session.id
+    order.stripe_checkout_url = session.url
+    order.stock_reserved_until = reserved_until
     order.save(
         update_fields=[
             "payment_provider",
             "payment_status_detail",
             "stripe_checkout_session_id",
+            "stripe_checkout_url",
+            "stock_reserved_until",
         ]
     )
     return redirect(session.url, permanent=False)
@@ -3173,7 +3289,12 @@ def stripe_webhook(request):
         return HttpResponse(str(exc), status=400)
 
     event_type = event.get("type", "")
-    if event_type != "checkout.session.completed":
+    if event_type not in {
+        "checkout.session.completed",
+        "checkout.session.expired",
+        "checkout.session.async_payment_succeeded",
+        "checkout.session.async_payment_failed",
+    }:
         return JsonResponse({"received": True, "ignored": event_type})
 
     session = event.get("data", {}).get("object", {})
@@ -3206,15 +3327,36 @@ def stripe_webhook(request):
         ):
             return HttpResponse("La sesion de Stripe no coincide con la orden.", status=400)
 
+        if event_type == "checkout.session.expired":
+            if order.status == Order.Status.PENDING:
+                order.status = Order.Status.CANCELED
+                order.payment_status_detail = "checkout_session_expired"
+                order.stock_reserved_until = None
+                order.save(update_fields=["status", "payment_status_detail", "stock_reserved_until"])
+            return JsonResponse({"received": True, "status": "expired"})
+
         if order.status == Order.Status.PAID:
             return JsonResponse({"received": True, "status": "already_paid"})
 
         if order.status != Order.Status.PENDING:
             return JsonResponse({"received": True, "status": order.status.lower()})
 
+        if event_type == "checkout.session.async_payment_failed":
+            order.status = Order.Status.FAILED
+            order.payment_status_detail = "async_payment_failed"
+            order.stock_reserved_until = None
+            order.save(update_fields=["status", "payment_status_detail", "stock_reserved_until"])
+            return JsonResponse({"received": True, "status": "failed"})
+
+        if session.get("payment_status") != "paid":
+            order.payment_status_detail = "checkout_completed_pending_payment"
+            order.save(update_fields=["payment_status_detail"])
+            return JsonResponse({"received": True, "status": "pending_payment"})
+
         try:
             snapshot = _build_fulfillment_snapshot_from_order(order)
-            _fulfill_paid_order(order, snapshot)
+            with transaction.atomic():
+                _fulfill_paid_order(order, snapshot)
         except OrderFulfillmentError:
             order.payment_provider = "stripe"
             order.payment_status_detail = "paid_fulfillment_failed"
@@ -3243,6 +3385,7 @@ def stripe_webhook(request):
         if payment_intent_id:
             order.stripe_payment_intent_id = payment_intent_id
         order.payment_confirmed_at = timezone.now()
+        order.stock_reserved_until = None
         order.save(
             update_fields=[
                 "status",
@@ -3251,6 +3394,7 @@ def stripe_webhook(request):
                 "stripe_checkout_session_id",
                 "stripe_payment_intent_id",
                 "payment_confirmed_at",
+                "stock_reserved_until",
             ]
         )
         _convert_active_cart_after_payment(order)
@@ -3263,14 +3407,7 @@ def stripe_webhook(request):
 def delete_user(request, pk):
     if request.method != "POST":
         return HttpResponseNotAllowed(["POST"])
-    if request.user.pk == pk:
-        return HttpResponseBadRequest("No puedes eliminar tu propia cuenta.")
-
-    user = get_object_or_404(User, pk=pk)
-    if (user.is_staff or user.is_superuser) and not _is_root_admin(request.user):
-        return HttpResponseBadRequest("Solo la cuenta admin puede eliminar cuentas administradoras.")
-    user.delete()
-    return redirect("user_list")
+    return HttpResponseForbidden("La eliminación de usuarios está deshabilitada.")
 
 
 @login_required
@@ -3542,7 +3679,7 @@ def edit_profile(request):
         request.user.email = email_form.cleaned_data["email"]
         request.user.save(update_fields=["email"])
         messages.success(request, "Changes saved." if english else "Cambios guardados.")
-        return redirect("edit_profile")
+        return redirect("home")
 
     return render(
         request,

@@ -1,8 +1,11 @@
 ﻿from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
+import hashlib
+import hmac
 import json
 import tempfile
+import time
 from urllib.parse import urlsplit
 from unittest.mock import patch
 
@@ -49,7 +52,6 @@ class AuthFlowTests(TestCase):
             {
                 "username": "cliente1",
                 "email": "cliente1@example.com",
-                "display_name": "Cliente Uno",
                 "document_number": "100000001",
                 "contact_number": "3001234567",
                 "password1": "StrongPass123!",
@@ -63,11 +65,12 @@ class AuthFlowTests(TestCase):
             User.objects.filter(username="cliente1", email="cliente1@example.com").exists()
         )
         profile = Profile.objects.get(user__username="cliente1")
-        self.assertEqual(profile.display_name, "Cliente Uno")
+        self.assertEqual(profile.display_name, "")
         self.assertFalse(profile.email_verified)
         self.assertEqual(len(mail.outbox), 1)
         self.assertIn("Confirma tu correo", mail.outbox[0].subject)
         self.assertIn("/accounts/verify-email/confirm/", mail.outbox[0].body)
+        self.assertIn("Hola cliente1", mail.outbox[0].body)
         self.assertContains(response, "Revisa tu correo")
 
     def test_login_with_valid_credentials(self):
@@ -354,7 +357,8 @@ class AuthFlowTests(TestCase):
         user.refresh_from_db()
         self.assertTrue(user.check_password("NewStrongPass123!"))
 
-    def test_signup_requires_display_name(self):
+    @override_settings(EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend")
+    def test_signup_uses_username_without_display_name(self):
         response = self.client.post(
             reverse("signup"),
             {
@@ -366,9 +370,9 @@ class AuthFlowTests(TestCase):
             },
         )
 
-        self.assertEqual(response.status_code, 200)
-        self.assertContains(response, "Este campo es obligatorio")
-        self.assertFalse(User.objects.filter(username="cliente_sin_nombre_mostrar").exists())
+        self.assertRedirects(response, reverse("home"))
+        self.assertTrue(User.objects.filter(username="cliente_sin_nombre_mostrar").exists())
+        self.assertIn("Hola cliente_sin_nombre_mostrar", mail.outbox[0].body)
 
     def test_signup_rejects_duplicate_email(self):
         User.objects.create_user(
@@ -382,7 +386,6 @@ class AuthFlowTests(TestCase):
             {
                 "username": "cliente_nuevo",
                 "email": "repetido@example.com",
-                "display_name": "Cliente Nuevo",
                 "contact_number": "3001234570",
                 "password1": "StrongPass123!",
                 "password2": "StrongPass123!",
@@ -395,7 +398,7 @@ class AuthFlowTests(TestCase):
         self.assertFalse(User.objects.filter(username="cliente_nuevo").exists())
 
     @override_settings(EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend")
-    def test_signup_allows_duplicate_display_name(self):
+    def test_signup_form_omits_legacy_display_name(self):
         existing_user = User.objects.create_user(
             username="cliente_display_existente",
             email="display_existente@example.com",
@@ -411,7 +414,6 @@ class AuthFlowTests(TestCase):
             {
                 "username": "cliente_display_nuevo",
                 "email": "display_nuevo@example.com",
-                "display_name": "Nombre Festival",
                 "contact_number": "3001234571",
                 "password1": "StrongPass123!",
                 "password2": "StrongPass123!",
@@ -421,6 +423,13 @@ class AuthFlowTests(TestCase):
         self.assertRedirects(response, reverse("home"))
         self.assertTrue(User.objects.filter(username="cliente_display_nuevo").exists())
         self.assertEqual(len(mail.outbox), 1)
+        self.assertIn("Hola cliente_display_nuevo", mail.outbox[0].body)
+        signup_page = self.client.get(reverse("signup"))
+        self.assertNotContains(signup_page, 'name="display_name"')
+        self.client.force_login(existing_user)
+        home_page = self.client.get(reverse("home"))
+        self.assertContains(home_page, "Hola, cliente_display_existente.")
+        self.assertNotContains(home_page, "Nombre Festival")
 
     def test_signup_rejects_non_numeric_contact(self):
         response = self.client.post(
@@ -960,7 +969,7 @@ class EventViewsTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "¿Estas seguro de enviar boleta a")
-        self.assertContains(response, "Cristian")
+        self.assertContains(response, recipient.username)
         self.assertEqual(response.context["transfer_state"]["mode"], "confirm")
 
     def _deprecated_my_tickets_transfer_confirm_moves_ticket_to_recipient(self):
@@ -1142,7 +1151,7 @@ class EventViewsTests(TestCase):
         ticket.refresh_from_db()
         self.assertEqual(ticket.order.user_id, owner.pk)
 
-    def test_my_tickets_transfer_preview_shows_recipient_profile_name(self):
+    def test_my_tickets_transfer_preview_shows_recipient_username(self):
         owner = User.objects.create_user(
             username="owner_transfer_preview_new",
             password="StrongPass123!",
@@ -1175,7 +1184,7 @@ class EventViewsTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "Estas seguro de transferir la boleta")
-        self.assertContains(response, "Cristian")
+        self.assertContains(response, recipient.username)
         self.assertEqual(response.context["transfer_state"]["mode"], "confirm")
 
     def test_my_tickets_transfer_preview_shows_ticket_type_name(self):
@@ -1297,7 +1306,7 @@ class EventViewsTests(TestCase):
         self.assertEqual(order.quantity, 1)
         self.assertEqual(order.total_usd, Decimal("2.50"))
         self.assertTrue(Notification.objects.filter(user=recipient, title="Boleta recibida").exists())
-        self.assertContains(confirm, "fue transferida a Maria")
+        self.assertContains(confirm, f"fue transferida a {recipient.username}")
 
     def test_transfer_notification_includes_ticket_type_name(self):
         owner = User.objects.create_user(
@@ -1874,7 +1883,7 @@ class EventViewsTests(TestCase):
             ).exists()
         )
         detail_response = self.client.get(reverse("event_detail", args=[self.active_event.pk]))
-        self.assertContains(detail_response, "Cristian")
+        self.assertContains(detail_response, admin.username)
         self.assertContains(detail_response, "Admin")
 
     def test_admin_sees_review_textarea_without_clicking_save(self):
@@ -2427,6 +2436,8 @@ class CheckoutFlowTests(TestCase):
         self.assertEqual(order.items.count(), 1)
         self.assertEqual(order.tickets.count(), 0)
         self.assertEqual(order.stripe_checkout_session_id, "cs_test_checkout_direct")
+        self.assertEqual(order.stripe_checkout_url, FakeSession.url)
+        self.assertEqual(mocked_create_checkout_session.call_args.kwargs["expires_at"], order.stock_reserved_until)
         cart = Cart.objects.get(user=self.user, status=Cart.Status.ACTIVE)
         self.assertEqual(cart.items.count(), 1)
 
@@ -2480,7 +2491,7 @@ class CheckoutFlowTests(TestCase):
         self.assertFalse(ProductRedemption.objects.filter(order=order, user=self.user, event=self.event).exists())
 
     @patch("core.views.create_checkout_session")
-    def test_checkout_reuses_existing_pending_order_instead_of_creating_duplicate(self, mocked_create_checkout_session):
+    def test_checkout_reuses_active_stripe_session_without_changing_order(self, mocked_create_checkout_session):
         class FakeSession:
             id = "cs_test_reuse_direct"
             url = "https://checkout.stripe.test/session/reuse"
@@ -2494,14 +2505,15 @@ class CheckoutFlowTests(TestCase):
         first_order = Order.objects.get(user=self.user, event=self.event, status=Order.Status.PENDING)
         self.assertEqual(Order.objects.filter(user=self.user, event=self.event, status=Order.Status.PENDING).count(), 1)
 
-        self.client.post(reverse("add_ticket_to_cart", args=[self.event.pk]), {"quantity": "2"})
         second_response = self.client.post(reverse("checkout_cart"))
 
         self.assertEqual(second_response.status_code, 302)
         self.assertEqual(Order.objects.filter(user=self.user, event=self.event, status=Order.Status.PENDING).count(), 1)
         first_order.refresh_from_db()
-        self.assertEqual(first_order.quantity, 3)
+        self.assertEqual(first_order.quantity, 1)
         self.assertEqual(first_order.items.count(), 1)
+        self.assertEqual(mocked_create_checkout_session.call_count, 1)
+        self.assertIsNotNone(first_order.stock_reserved_until)
 
     def test_order_supports_payment_metadata_fields_for_future_gateway(self):
         order = Order.objects.create(
@@ -2556,6 +2568,9 @@ class CheckoutFlowTests(TestCase):
         self.assertEqual(order.payment_provider, "stripe")
         self.assertEqual(order.payment_status_detail, "checkout_session_created")
         self.assertEqual(order.stripe_checkout_session_id, "cs_test_mocked")
+        retry = self.client.post(reverse("start_stripe_checkout", args=[order.pk]))
+        self.assertEqual(retry.url, FakeSession.url)
+        self.assertEqual(mocked_create_checkout_session.call_count, 1)
 
     def test_stripe_checkout_success_page_shows_confirmed_copy_for_paid_order(self):
         order = Order.objects.create(
@@ -2639,6 +2654,7 @@ class CheckoutFlowTests(TestCase):
                 "object": {
                     "id": "cs_test_mocked",
                     "payment_intent": "pi_test_mocked",
+                    "payment_status": "paid",
                     "metadata": {"order_id": str(order.pk)},
                 }
             },
@@ -2677,6 +2693,388 @@ class CheckoutFlowTests(TestCase):
         self.assertEqual(second_response.status_code, 200)
         self.assertEqual(order.tickets.count(), 1)
         self.assertEqual(Ticket.objects.filter(order=order).count(), 1)
+
+    @override_settings(STRIPE_WEBHOOK_SECRET="local-signature-test-secret")
+    def test_signed_webhook_rejects_invalid_signature_and_fulfills_once(self):
+        order = Order.objects.create(
+            user=self.user, event=self.event, status=Order.Status.PENDING,
+            stripe_checkout_session_id="cs_signed_local",
+        )
+        OrderItem.objects.create(
+            order=order, event=self.event, item_type=OrderItem.ItemType.TICKET,
+            ticket_type=self.general_type, item_name=self.general_type.name,
+            unit_price_usd=self.general_type.price_usd, quantity=1,
+            total_usd=self.general_type.price_usd,
+        )
+        payload = json.dumps({
+            "id": "evt_signed_local", "object": "event",
+            "type": "checkout.session.completed",
+            "data": {"object": {
+                "id": "cs_signed_local", "object": "checkout.session",
+                "metadata": {"order_id": str(order.pk)},
+                "payment_intent": "pi_signed_local", "payment_status": "paid",
+            }},
+        }, separators=(",", ":")).encode("utf-8")
+        timestamp = int(time.time())
+        signature = hmac.new(
+            b"local-signature-test-secret",
+            str(timestamp).encode("ascii") + b"." + payload,
+            hashlib.sha256,
+        ).hexdigest()
+        valid_header = f"t={timestamp},v1={signature}"
+        url = reverse("stripe_webhook")
+
+        invalid = self.client.post(
+            url, data=payload, content_type="application/json",
+            HTTP_STRIPE_SIGNATURE=f"t={timestamp},v1={'0' * 64}",
+        )
+        order.refresh_from_db()
+        self.assertEqual(invalid.status_code, 400)
+        self.assertEqual(order.status, Order.Status.PENDING)
+        self.assertFalse(Ticket.objects.filter(order=order).exists())
+
+        valid = self.client.post(
+            url, data=payload, content_type="application/json",
+            HTTP_STRIPE_SIGNATURE=valid_header,
+        )
+        duplicate = self.client.post(
+            url, data=payload, content_type="application/json",
+            HTTP_STRIPE_SIGNATURE=valid_header,
+        )
+        order.refresh_from_db()
+        self.assertEqual(valid.status_code, 200)
+        self.assertEqual(duplicate.json()["status"], "already_paid")
+        self.assertEqual(order.status, Order.Status.PAID)
+        self.assertEqual(Ticket.objects.filter(order=order).count(), 1)
+
+    @patch("core.views.retrieve_checkout_session")
+    @patch("core.views.create_checkout_session")
+    @patch("core.views.construct_webhook_event")
+    def test_last_product_is_reserved_until_first_session_expires(
+        self, mocked_webhook, mocked_checkout, mocked_retrieve,
+    ):
+        self.product_variant.stock_total = 1
+        self.product_variant.save(update_fields=["stock_total"])
+        second_buyer = User.objects.create_user(
+            username="checkout_second_buyer", password="StrongPass123!",
+        )
+
+        class FakeSession:
+            def __init__(self, session_id):
+                self.id = session_id
+                self.url = f"https://checkout.stripe.test/session/{session_id}"
+
+        mocked_checkout.side_effect = [FakeSession("cs_last_first"), FakeSession("cs_last_second")]
+        self.client.force_login(self.user)
+        self.client.post(
+            reverse("add_product_to_cart", args=[self.event.pk]),
+            {"product_variant": str(self.product_variant.pk), "quantity": "1"},
+        )
+        first_checkout = self.client.post(reverse("checkout_cart"))
+        first_order = Order.objects.get(user=self.user, event=self.event)
+        self.assertEqual(first_checkout.url, "https://checkout.stripe.test/session/cs_last_first")
+        self.assertIsNotNone(first_order.stock_reserved_until)
+
+        self.client.force_login(second_buyer)
+        self.client.post(
+            reverse("add_product_to_cart", args=[self.event.pk]),
+            {"product_variant": str(self.product_variant.pk), "quantity": "1"},
+        )
+        blocked = self.client.post(reverse("checkout_cart"), follow=True)
+        self.assertContains(blocked, "No hay suficiente stock")
+        self.assertEqual(mocked_checkout.call_count, 1)
+        self.assertFalse(Order.objects.filter(user=second_buyer).exists())
+
+        first_order.stock_reserved_until = datetime.now(timezone.utc) - timedelta(seconds=1)
+        first_order.save(update_fields=["stock_reserved_until"])
+        mocked_retrieve.return_value = {"status": "expired"}
+        second_checkout = self.client.post(reverse("checkout_cart"))
+        self.assertEqual(second_checkout.url, "https://checkout.stripe.test/session/cs_last_second")
+        second_order = Order.objects.get(user=second_buyer, event=self.event)
+        first_order.refresh_from_db()
+        self.assertEqual(first_order.status, Order.Status.CANCELED)
+        self.assertEqual(second_order.status, Order.Status.PENDING)
+        self.assertFalse(ProductRedemption.objects.exists())
+
+        def paid_event(order, session_id):
+            return {
+                "type": "checkout.session.completed",
+                "data": {"object": {
+                    "id": session_id,
+                    "payment_intent": f"pi_{session_id}",
+                    "payment_status": "paid",
+                    "metadata": {"order_id": str(order.pk)},
+                }},
+            }
+
+        mocked_webhook.side_effect = [
+            {"type": "checkout.session.expired", "data": {"object": {
+                "id": "cs_last_first", "metadata": {"order_id": str(first_order.pk)},
+            }}},
+            paid_event(second_order, "cs_last_second"),
+        ]
+        webhook_url = reverse("stripe_webhook")
+        webhook_kwargs = {
+            "data": b"{}", "content_type": "application/json",
+            "HTTP_STRIPE_SIGNATURE": "sig_test_last_unit",
+        }
+        first_result = self.client.post(webhook_url, **webhook_kwargs)
+        second_result = self.client.post(webhook_url, **webhook_kwargs)
+
+        first_order.refresh_from_db()
+        second_order.refresh_from_db()
+        self.assertEqual(first_result.status_code, 200)
+        self.assertEqual(second_result.status_code, 200)
+        self.assertEqual(first_order.status, Order.Status.CANCELED)
+        self.assertEqual(second_order.status, Order.Status.PAID)
+        self.assertIsNone(first_order.stock_reserved_until)
+        self.assertIsNone(second_order.stock_reserved_until)
+        self.assertFalse(ProductRedemption.objects.filter(order=first_order).exists())
+        self.assertEqual(ProductRedemption.objects.filter(order=second_order).count(), 1)
+        self.assertEqual(self.product_variant.remaining_stock, 0)
+
+    @patch("core.views.retrieve_checkout_session")
+    @patch("core.views.create_checkout_session")
+    @patch("core.views.construct_webhook_event")
+    def test_late_paid_webhook_keeps_last_unit_reserved(
+        self, mocked_webhook, mocked_checkout, mocked_retrieve,
+    ):
+        self.product_variant.stock_total = 1
+        self.product_variant.save(update_fields=["stock_total"])
+
+        class FakeSession:
+            id = "cs_late_paid"
+            url = "https://checkout.stripe.test/session/late-paid"
+
+        mocked_checkout.return_value = FakeSession()
+        self.client.force_login(self.user)
+        self.client.post(
+            reverse("add_product_to_cart", args=[self.event.pk]),
+            {"product_variant": str(self.product_variant.pk), "quantity": "1"},
+        )
+        self.client.post(reverse("checkout_cart"))
+        first_order = Order.objects.get(user=self.user, event=self.event)
+        first_order.stock_reserved_until = datetime.now(timezone.utc) - timedelta(seconds=1)
+        first_order.save(update_fields=["stock_reserved_until"])
+
+        second_buyer = User.objects.create_user(
+            username="late_webhook_buyer", password="StrongPass123!",
+        )
+        self.client.force_login(second_buyer)
+        self.client.post(
+            reverse("add_product_to_cart", args=[self.event.pk]),
+            {"product_variant": str(self.product_variant.pk), "quantity": "1"},
+        )
+        mocked_retrieve.side_effect = [RuntimeError("Stripe unavailable"), {"status": "complete"}]
+        for _ in range(2):
+            blocked = self.client.post(reverse("checkout_cart"), follow=True)
+            self.assertContains(blocked, "No hay suficiente stock")
+        self.assertEqual(mocked_checkout.call_count, 1)
+        self.assertFalse(Order.objects.filter(user=second_buyer).exists())
+        self.assertEqual(first_order.status, Order.Status.PENDING)
+
+        mocked_webhook.return_value = {
+            "type": "checkout.session.completed",
+            "data": {"object": {
+                "id": FakeSession.id, "payment_intent": "pi_late_paid",
+                "payment_status": "paid",
+                "metadata": {"order_id": str(first_order.pk)},
+            }},
+        }
+        paid = self.client.post(
+            reverse("stripe_webhook"), data=b"{}", content_type="application/json",
+            HTTP_STRIPE_SIGNATURE="sig_late_paid",
+        )
+        first_order.refresh_from_db()
+        self.assertEqual(paid.status_code, 200)
+        self.assertEqual(first_order.status, Order.Status.PAID)
+        self.assertEqual(ProductRedemption.objects.filter(order=first_order).count(), 1)
+        self.assertEqual(self.product_variant.remaining_stock, 0)
+
+        mocked_webhook.return_value = {
+            "type": "checkout.session.expired",
+            "data": {"object": {
+                "id": FakeSession.id, "metadata": {"order_id": str(first_order.pk)},
+            }},
+        }
+        late_expiration = self.client.post(
+            reverse("stripe_webhook"), data=b"{}", content_type="application/json",
+            HTTP_STRIPE_SIGNATURE="sig_late_expiration",
+        )
+        first_order.refresh_from_db()
+        self.assertEqual(late_expiration.status_code, 200)
+        self.assertEqual(first_order.status, Order.Status.PAID)
+        self.assertEqual(ProductRedemption.objects.filter(order=first_order).count(), 1)
+
+    @patch("core.views.construct_webhook_event")
+    def test_expired_checkout_webhook_releases_active_reservation(self, mocked_webhook):
+        self.product_variant.stock_total = 1
+        self.product_variant.save(update_fields=["stock_total"])
+        order = Order.objects.create(
+            user=self.user, event=self.event, status=Order.Status.PENDING,
+            stripe_checkout_session_id="cs_expiring",
+            stock_reserved_until=datetime.now(timezone.utc) + timedelta(minutes=20),
+        )
+        OrderItem.objects.create(
+            order=order, event=self.event, item_type=OrderItem.ItemType.PRODUCT,
+            product_variant=self.product_variant, item_name=self.product.name,
+            unit_price_usd=self.product.price_usd, quantity=1,
+            total_usd=self.product.price_usd,
+        )
+        mocked_webhook.return_value = {
+            "type": "checkout.session.expired",
+            "data": {"object": {
+                "id": "cs_expiring", "metadata": {"order_id": str(order.pk)},
+            }},
+        }
+
+        response = self.client.post(
+            reverse("stripe_webhook"), data=b"{}", content_type="application/json",
+            HTTP_STRIPE_SIGNATURE="sig_test_expired",
+        )
+
+        order.refresh_from_db()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(order.status, Order.Status.CANCELED)
+        self.assertIsNone(order.stock_reserved_until)
+        self.assertEqual(self.product_variant.remaining_stock, 1)
+
+    @patch("core.views.construct_webhook_event")
+    def test_delayed_payment_fulfills_only_after_success(self, mocked_webhook):
+        order = Order.objects.create(
+            user=self.user, event=self.event, status=Order.Status.PENDING,
+            stripe_checkout_session_id="cs_async_payment",
+            stock_reserved_until=datetime.now(timezone.utc) + timedelta(minutes=20),
+        )
+        OrderItem.objects.create(
+            order=order, event=self.event, item_type=OrderItem.ItemType.PRODUCT,
+            product_variant=self.product_variant, item_name=self.product.name,
+            unit_price_usd=self.product.price_usd, quantity=1,
+            total_usd=self.product.price_usd,
+        )
+        session = {
+            "id": "cs_async_payment", "metadata": {"order_id": str(order.pk)},
+            "payment_intent": "pi_async_payment", "payment_status": "unpaid",
+        }
+        mocked_webhook.side_effect = [
+            {"type": "checkout.session.completed", "data": {"object": session}},
+            {"type": "checkout.session.async_payment_succeeded", "data": {
+                "object": {**session, "payment_status": "paid"},
+            }},
+        ]
+        webhook_args = {
+            "data": b"{}", "content_type": "application/json",
+            "HTTP_STRIPE_SIGNATURE": "sig_async_payment",
+        }
+
+        pending = self.client.post(reverse("stripe_webhook"), **webhook_args)
+        order.refresh_from_db()
+        self.assertEqual(pending.json()["status"], "pending_payment")
+        self.assertEqual(order.status, Order.Status.PENDING)
+        self.assertFalse(ProductRedemption.objects.filter(order=order).exists())
+
+        paid = self.client.post(reverse("stripe_webhook"), **webhook_args)
+        order.refresh_from_db()
+        self.assertEqual(paid.json()["status"], "paid")
+        self.assertEqual(order.status, Order.Status.PAID)
+        self.assertEqual(ProductRedemption.objects.filter(order=order).count(), 1)
+
+        mocked_webhook.side_effect = None
+        mocked_webhook.return_value = {
+            "type": "checkout.session.completed", "data": {"object": session},
+        }
+        late_completed = self.client.post(reverse("stripe_webhook"), **webhook_args)
+        order.refresh_from_db()
+        self.assertEqual(late_completed.json()["status"], "already_paid")
+        self.assertEqual(order.status, Order.Status.PAID)
+        self.assertEqual(ProductRedemption.objects.filter(order=order).count(), 1)
+
+    @patch("core.views.construct_webhook_event")
+    def test_delayed_payment_failure_releases_reservation(self, mocked_webhook):
+        order = Order.objects.create(
+            user=self.user, event=self.event, status=Order.Status.PENDING,
+            stripe_checkout_session_id="cs_async_failed",
+            stock_reserved_until=datetime.now(timezone.utc) + timedelta(minutes=20),
+        )
+        mocked_webhook.return_value = {
+            "type": "checkout.session.async_payment_failed",
+            "data": {"object": {
+                "id": "cs_async_failed", "metadata": {"order_id": str(order.pk)},
+                "payment_status": "unpaid",
+            }},
+        }
+
+        response = self.client.post(
+            reverse("stripe_webhook"), data=b"{}", content_type="application/json",
+            HTTP_STRIPE_SIGNATURE="sig_async_failed",
+        )
+        order.refresh_from_db()
+        self.assertEqual(response.json()["status"], "failed")
+        self.assertEqual(order.status, Order.Status.FAILED)
+        self.assertIsNone(order.stock_reserved_until)
+
+    @patch("core.views.construct_webhook_event")
+    def test_failed_mixed_fulfillment_does_not_issue_partial_tickets(self, mocked_webhook):
+        self.product_variant.stock_total = 0
+        self.product_variant.save(update_fields=["stock_total"])
+        order = Order.objects.create(
+            user=self.user, event=self.event, status=Order.Status.PENDING,
+            stripe_checkout_session_id="cs_partial_delivery",
+        )
+        OrderItem.objects.create(
+            order=order, event=self.event, item_type=OrderItem.ItemType.TICKET,
+            ticket_type=self.general_type, item_name=self.general_type.name,
+            unit_price_usd=self.general_type.price_usd, quantity=1,
+            total_usd=self.general_type.price_usd,
+        )
+        OrderItem.objects.create(
+            order=order, event=self.event, item_type=OrderItem.ItemType.PRODUCT,
+            product_variant=self.product_variant, item_name=self.product.name,
+            unit_price_usd=self.product.price_usd, quantity=1,
+            total_usd=self.product.price_usd,
+        )
+        mocked_webhook.return_value = {
+            "type": "checkout.session.completed",
+            "data": {"object": {
+                "id": "cs_partial_delivery", "metadata": {"order_id": str(order.pk)},
+                "payment_status": "paid", "payment_intent": "pi_partial_delivery",
+            }},
+        }
+
+        response = self.client.post(
+            reverse("stripe_webhook"), data=b"{}", content_type="application/json",
+            HTTP_STRIPE_SIGNATURE="sig_partial_delivery",
+        )
+        order.refresh_from_db()
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(order.payment_status_detail, "paid_fulfillment_failed")
+        self.assertFalse(Ticket.objects.filter(order=order).exists())
+        self.assertFalse(ProductRedemption.objects.filter(order=order).exists())
+
+    @patch("core.views.create_checkout_session")
+    def test_last_ticket_is_reserved_for_first_checkout(self, mocked_checkout):
+        self.general_type.stock_total = 1
+        self.general_type.save(update_fields=["stock_total"])
+
+        class FakeSession:
+            id = "cs_last_ticket"
+            url = "https://checkout.stripe.test/session/last-ticket"
+
+        mocked_checkout.return_value = FakeSession()
+        self.client.force_login(self.user)
+        self.client.post(reverse("add_ticket_to_cart", args=[self.event.pk]), {"quantity": "1"})
+        self.assertEqual(self.client.post(reverse("checkout_cart")).url, FakeSession.url)
+
+        second_buyer = User.objects.create_user(
+            username="second_ticket_buyer", password="StrongPass123!",
+        )
+        self.client.force_login(second_buyer)
+        self.client.post(reverse("add_ticket_to_cart", args=[self.event.pk]), {"quantity": "1"})
+        response = self.client.post(reverse("checkout_cart"), follow=True)
+
+        self.assertContains(response, "No hay suficientes boletas")
+        self.assertEqual(mocked_checkout.call_count, 1)
+        self.assertFalse(Order.objects.filter(user=second_buyer).exists())
 
     @patch("core.views.construct_webhook_event")
     def test_stripe_webhook_ignores_non_completed_events(self, mocked_construct_webhook_event):
@@ -4327,7 +4725,6 @@ class AdminUserManagementTests(TestCase):
             {
                 "username": "created_from_admin",
                 "email": "created_from_admin@example.com",
-                "display_name": "Creado desde admin",
                 "contact_number": "3001234569",
                 "password1": "StrongPass123!",
                 "password2": "StrongPass123!",
@@ -4362,33 +4759,23 @@ class AdminUserManagementTests(TestCase):
         self.assertContains(response, "Este campo es obligatorio")
         self.assertFalse(User.objects.filter(username="created_without_email").exists())
 
-    def test_staff_can_delete_another_user(self):
-        self.client.login(username="users_admin", password="StrongPass123!")
-        response = self.client.post(reverse("delete_user", args=[self.customer.pk]))
+    def test_user_deletion_is_disabled_for_all_staff_accounts(self):
+        for actor in [self.root_admin, self.admin]:
+            self.client.force_login(actor)
+            response = self.client.get(reverse("user_list"))
+            self.assertNotContains(response, ">Eliminar</button>")
+            for target in [self.root_admin, self.admin, self.customer, self.other_staff]:
+                with self.subTest(actor=actor.username, target=target.username):
+                    url = reverse("delete_user", args=[target.pk])
+                    self.assertNotContains(response, url)
+                    result = self.client.post(url)
+                    self.assertEqual(result.status_code, 403)
+                    self.assertTrue(User.objects.filter(pk=target.pk).exists())
 
-        self.assertRedirects(response, reverse("user_list"))
-        self.assertFalse(User.objects.filter(pk=self.customer.pk).exists())
-
-    def test_staff_cannot_delete_own_account(self):
-        self.client.login(username="users_admin", password="StrongPass123!")
-        response = self.client.post(reverse("delete_user", args=[self.admin.pk]))
-
-        self.assertEqual(response.status_code, 400)
-        self.assertTrue(User.objects.filter(pk=self.admin.pk).exists())
-
-    def test_non_root_admin_cannot_delete_other_admin(self):
-        self.client.login(username="users_admin", password="StrongPass123!")
-        response = self.client.post(reverse("delete_user", args=[self.other_staff.pk]))
-
-        self.assertEqual(response.status_code, 400)
-        self.assertTrue(User.objects.filter(pk=self.other_staff.pk).exists())
-
-    def test_root_admin_can_delete_other_admin(self):
-        self.client.login(username="admin", password="StrongPass123!")
-        response = self.client.post(reverse("delete_user", args=[self.other_staff.pk]))
-
-        self.assertRedirects(response, reverse("user_list"))
-        self.assertFalse(User.objects.filter(pk=self.other_staff.pk).exists())
+    def test_non_root_admin_has_no_actions_menu_for_customer(self):
+        self.client.force_login(self.admin)
+        response = self.client.get(reverse("user_list"), {"q": self.customer.username})
+        self.assertNotContains(response, '<details class="user-actions">')
 
     def test_root_admin_can_promote_non_admin_user(self):
         self.client.login(username="admin", password="StrongPass123!")
@@ -4989,7 +5376,6 @@ class ProfileCustomizationTests(TestCase):
                 "email": "profile_user_updated@example.com",
                 "document_number": "100000201",
                 "contact_number": "3001234501",
-                "display_name": "Nombre Visible",
                 "bio": "Bio corta",
                 "photo": file,
             },
@@ -5002,9 +5388,10 @@ class ProfileCustomizationTests(TestCase):
         profile = Profile.objects.get(user=self.user)
         self.user.refresh_from_db()
         self.assertEqual(self.user.email, "profile_user_updated@example.com")
-        self.assertEqual(profile.display_name, "Nombre Visible")
+        self.assertEqual(profile.display_name, "")
         self.assertEqual(profile.bio, "Bio corta")
         self.assertTrue(bool(profile.photo))
+        self.assertContains(response, "Hola, profile_user.")
 
     def test_admin_can_customize_own_profile(self):
         self.client.login(username="profile_admin", password="StrongPass123!")
@@ -5014,7 +5401,6 @@ class ProfileCustomizationTests(TestCase):
                 "email": "profile_admin_updated@example.com",
                 "document_number": "100000202",
                 "contact_number": "3001234502",
-                "display_name": "Admin Visible",
                 "bio": "Admin bio",
             },
             follow=True,
@@ -5026,7 +5412,8 @@ class ProfileCustomizationTests(TestCase):
         profile = Profile.objects.get(user=self.admin)
         self.admin.refresh_from_db()
         self.assertEqual(self.admin.email, "profile_admin_updated@example.com")
-        self.assertEqual(profile.display_name, "Admin Visible")
+        self.assertEqual(profile.display_name, "")
+        self.assertContains(response, "Hola, profile_admin.")
 
     def test_user_can_delete_profile_photo_when_saving_changes(self):
         self.client.login(username="profile_user", password="StrongPass123!")
@@ -5041,7 +5428,6 @@ class ProfileCustomizationTests(TestCase):
                 "email": "profile_user_photo@example.com",
                 "document_number": "100000203",
                 "contact_number": "3001234503",
-                "display_name": "Con Foto",
                 "bio": "Bio",
                 "photo": file,
             },
@@ -5054,7 +5440,6 @@ class ProfileCustomizationTests(TestCase):
                 "email": "profile_user_photo@example.com",
                 "document_number": "100000203",
                 "contact_number": "3001234503",
-                "display_name": "Con Foto",
                 "bio": "Bio",
                 "photo-clear": "on",
             },
@@ -5072,6 +5457,9 @@ class ProfileCustomizationTests(TestCase):
         self.assertContains(response, "Correo electrónico")
         self.assertContains(response, 'name="email"')
         self.assertContains(response, 'name="contact_number"')
+        self.assertContains(response, "Usuario que se muestra en el sitio:")
+        self.assertContains(response, "profile_user")
+        self.assertNotContains(response, 'name="display_name"')
 
     def test_profile_rejects_non_numeric_document_or_contact(self):
         self.client.login(username="profile_user", password="StrongPass123!")
@@ -5081,7 +5469,6 @@ class ProfileCustomizationTests(TestCase):
                 "email": "profile_user@example.com",
                 "document_number": "DOC-ABC",
                 "contact_number": "300-ABCD",
-                "display_name": "Nombre",
                 "bio": "Bio",
             },
             follow=True,
@@ -5341,3 +5728,140 @@ class CommerceFoundationModelsTests(TestCase):
 
         self.assertTrue(redemption.code.startswith("PROD-"))
         self.assertEqual(redemption.status, ProductRedemption.Status.PENDING)
+
+
+@override_settings(PAYMENTS_ENABLED=True)
+class EventProductPurchaseJourneyTests(TestCase):
+    @patch("core.views.create_checkout_session")
+    @patch("core.views.construct_webhook_event")
+    def test_event_products_purchase_and_single_pickup(self, mocked_webhook, mocked_checkout):
+        staff = User.objects.create_user(
+            username="event_product_staff", password="StrongPass123!", is_staff=True, is_superuser=True,
+        )
+        buyer = User.objects.create_user(
+            username="event_product_buyer", password="StrongPass123!",
+        )
+        validator = User.objects.create_user(
+            username="event_product_validator", password="StrongPass123!",
+        )
+        validator.user_permissions.add(
+            Permission.objects.get(content_type__app_label="core", codename="can_validate_tickets")
+        )
+
+        starts_at = datetime.now(timezone.utc) + timedelta(days=7)
+        products_payload = json.dumps([
+            {
+                "name": "Gorra Carnaval",
+                "description": "Para reclamar en el evento",
+                "price_usd": "12.00",
+                "is_active": True,
+                "has_variants": False,
+                "simple_stock": "10",
+                "variants": [],
+            },
+            {
+                "name": "Camiseta Carnaval",
+                "description": "Para reclamar en el evento",
+                "price_usd": "25.00",
+                "is_active": True,
+                "has_variants": True,
+                "variants": [{"name": "M / Roja", "stock_total": "5", "is_active": True}],
+            },
+        ])
+        self.client.force_login(staff)
+        create_response = self.client.post(reverse("create_event"), {
+            "title": "Evento de prueba con productos",
+            "description": "Compra y reclamacion de productos",
+            "location": "Atlanta",
+            "general_price_usd": "20.00",
+            "general_ticket_limit": "20",
+            "vip_price_usd": "",
+            "vip_ticket_limit": "",
+            "products_enabled": "on",
+            "products_payload": products_payload,
+            "age_rating": Event.AgeRating.ALL,
+            "datetime": starts_at.strftime("%Y-%m-%dT%H:%M"),
+            "end_datetime": (starts_at + timedelta(hours=4)).strftime("%Y-%m-%dT%H:%M"),
+        })
+        event = Event.objects.get(title="Evento de prueba con productos")
+        self.assertRedirects(create_response, reverse("event_detail", args=[event.pk]))
+        self.assertEqual(event.products.count(), 2)
+        shirt = ProductVariant.objects.get(product__event=event, product__name="Camiseta Carnaval")
+        cap = ProductVariant.objects.get(product__event=event, product__name="Gorra Carnaval")
+
+        self.client.force_login(buyer)
+        detail = self.client.get(reverse("event_detail", args=[event.pk]))
+        self.assertContains(detail, "Camiseta Carnaval")
+        self.assertContains(detail, "Gorra Carnaval")
+        self.client.post(reverse("add_ticket_to_cart", args=[event.pk]), {"quantity": "1"})
+        self.client.post(reverse("add_product_to_cart", args=[event.pk]), {
+            "product_variant": str(shirt.pk), "quantity": "2",
+        })
+        self.client.post(reverse("add_product_to_cart", args=[event.pk]), {
+            "product_variant": str(cap.pk), "quantity": "1",
+        })
+
+        class FakeSession:
+            id = "cs_test_event_products"
+            url = "https://checkout.stripe.test/event-products"
+
+        mocked_checkout.return_value = FakeSession()
+        checkout = self.client.post(reverse("checkout_cart"))
+        self.assertRedirects(checkout, FakeSession.url, fetch_redirect_response=False)
+        order = Order.objects.get(user=buyer, event=event)
+        self.assertEqual(order.status, Order.Status.PENDING)
+        self.assertEqual(order.total_usd, Decimal("82.00"))
+        self.assertEqual(order.items.count(), 3)
+        self.assertFalse(ProductRedemption.objects.filter(order=order).exists())
+
+        mocked_webhook.return_value = {
+            "type": "checkout.session.completed",
+            "data": {"object": {
+                "id": FakeSession.id,
+                "payment_intent": "pi_test_event_products",
+                "payment_status": "paid",
+                "metadata": {"order_id": str(order.pk)},
+            }},
+        }
+        webhook_url = reverse("stripe_webhook")
+        webhook_kwargs = {
+            "data": b"{}", "content_type": "application/json",
+            "HTTP_STRIPE_SIGNATURE": "sig_test_event_products",
+        }
+        self.assertEqual(self.client.post(webhook_url, **webhook_kwargs).status_code, 200)
+        order.refresh_from_db()
+        redemption = ProductRedemption.objects.get(order=order)
+        self.assertEqual(order.status, Order.Status.PAID)
+        self.assertEqual(order.tickets.count(), 1)
+        self.assertEqual(redemption.status, ProductRedemption.Status.PENDING)
+        self.assertTrue(redemption.code.startswith("PROD-"))
+        self.assertEqual(shirt.remaining_stock, 3)
+        self.assertEqual(cap.remaining_stock, 9)
+
+        purchases_url = reverse("my_tickets") + f"?event_id={event.pk}"
+        purchases = self.client.get(purchases_url)
+        self.assertContains(purchases, redemption.code)
+        self.assertContains(purchases, "Camiseta Carnaval")
+        self.assertContains(purchases, "Gorra Carnaval")
+        self.assertContains(purchases, "M / Roja")
+
+        self.client.force_login(validator)
+        validate_url = reverse("validate_product_redemption")
+        lookup = self.client.post(validate_url, {"action": "lookup", "code": redemption.code})
+        self.assertContains(lookup, "Codigo valido")
+        self.assertContains(lookup, "Camiseta Carnaval")
+        self.assertContains(lookup, "Gorra Carnaval")
+        delivered = self.client.post(validate_url, {"action": "deliver", "code": redemption.code})
+        self.assertContains(delivered, "Entrega aprobada")
+        redemption.refresh_from_db()
+        self.assertEqual(redemption.status, ProductRedemption.Status.DELIVERED)
+        self.assertEqual(redemption.delivered_by, validator)
+        self.assertIsNotNone(redemption.delivered_at)
+        repeated_delivery = self.client.post(validate_url, {"action": "deliver", "code": redemption.code})
+        self.assertContains(repeated_delivery, "No repitas la entrega")
+
+        self.assertEqual(self.client.post(webhook_url, **webhook_kwargs).status_code, 200)
+        self.assertEqual(ProductRedemption.objects.filter(order=order).count(), 1)
+        self.assertEqual(order.tickets.count(), 1)
+        self.client.force_login(buyer)
+        self.assertContains(self.client.get(purchases_url), "Entregado")

@@ -1,4 +1,4 @@
-{% load i18n %}{% get_current_language as LANGUAGE_CODE %}{% if LANGUAGE_CODE == 'en' %}Hello {{ display_name }},
+{% load i18n %}{% get_current_language as LANGUAGE_CODE %}{% if LANGUAGE_CODE == 'en' %}Hello {{ username }},
 
 Thank you for creating your account at Carnaval de Barranquilla ATL.
 
@@ -9,7 +9,7 @@ This link will remain available for 24 hours.
 
 If you did not create this account, you can ignore this email.
 
-Carnaval de Barranquilla ATL{% else %}Hola {{ display_name }},
+Carnaval de Barranquilla ATL{% else %}Hola {{ username }},
 
 Gracias por crear tu cuenta en Carnaval de Barranquilla ATL.
 
