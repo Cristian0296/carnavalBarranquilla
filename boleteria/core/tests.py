@@ -2384,6 +2384,34 @@ class CheckoutFlowTests(TestCase):
         self.assertContains(response, "Resumen de")
         self.assertContains(response, "Evento checkout - General")
 
+    @patch("core.views.create_checkout_session")
+    def test_price_fields_sent_by_browser_do_not_change_order(self, mocked_checkout):
+        class FakeSession:
+            id = "cs_price_tamper"
+            url = "https://checkout.stripe.test/price-tamper"
+
+        mocked_checkout.return_value = FakeSession()
+        self.client.force_login(self.user)
+        forged_price = {"price_usd": "0.01", "unit_price_usd": "0.01", "total_usd": "0.01"}
+        self.client.post(
+            reverse("add_ticket_to_cart", args=[self.event.pk]),
+            {"quantity": "1", **forged_price},
+        )
+        self.client.post(
+            reverse("add_product_to_cart", args=[self.event.pk]),
+            {"product_variant": str(self.product_variant.pk), "quantity": "1", **forged_price},
+        )
+        response = self.client.post(reverse("checkout_cart"), forged_price)
+
+        order = Order.objects.get(user=self.user, event=self.event)
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(order.total_usd, Decimal("45.00"))
+        self.assertCountEqual(
+            order.items.values_list("unit_price_usd", flat=True),
+            [Decimal("20.00"), Decimal("25.00")],
+        )
+        mocked_checkout.assert_called_once()
+
     def test_checkout_page_shows_payment_loading_overlay(self):
         self.client.login(username="checkout_user", password="StrongPass123!")
         self.client.post(reverse("add_ticket_to_cart", args=[self.event.pk]), {"quantity": "1"})
@@ -2655,6 +2683,8 @@ class CheckoutFlowTests(TestCase):
                     "id": "cs_test_mocked",
                     "payment_intent": "pi_test_mocked",
                     "payment_status": "paid",
+                    "amount_total": int(order.total_usd * 100),
+                    "currency": "usd",
                     "metadata": {"order_id": str(order.pk)},
                 }
             },
@@ -2694,11 +2724,62 @@ class CheckoutFlowTests(TestCase):
         self.assertEqual(order.tickets.count(), 1)
         self.assertEqual(Ticket.objects.filter(order=order).count(), 1)
 
+    @patch("core.views.construct_webhook_event")
+    def test_paid_webhook_rejects_wrong_amount_currency_or_session(self, mocked_webhook):
+        order = Order.objects.create(
+            user=self.user,
+            event=self.event,
+            status=Order.Status.PENDING,
+            stripe_checkout_session_id="cs_price_guard",
+            total_usd=self.general_type.price_usd,
+        )
+        OrderItem.objects.create(
+            order=order,
+            event=self.event,
+            item_type=OrderItem.ItemType.TICKET,
+            ticket_type=self.general_type,
+            item_name=self.general_type.name,
+            unit_price_usd=self.general_type.price_usd,
+            quantity=1,
+            total_usd=self.general_type.price_usd,
+        )
+        session = {
+            "id": "cs_price_guard",
+            "metadata": {"order_id": str(order.pk)},
+            "payment_intent": "pi_price_guard",
+            "payment_status": "paid",
+            "amount_total": int(order.total_usd * 100),
+            "currency": "usd",
+        }
+        for changes, expected_status in (
+            ({"id": ""}, 400),
+            ({"amount_total": None}, 409),
+            ({"amount_total": 1}, 409),
+            ({"currency": "cop"}, 409),
+        ):
+            with self.subTest(changes=changes):
+                mocked_webhook.return_value = {
+                    "type": "checkout.session.completed",
+                    "data": {"object": {**session, **changes}},
+                }
+                response = self.client.post(
+                    reverse("stripe_webhook"),
+                    data=b"{}",
+                    content_type="application/json",
+                    HTTP_STRIPE_SIGNATURE="sig_price_guard",
+                )
+                order.refresh_from_db()
+                self.assertEqual(response.status_code, expected_status)
+                self.assertEqual(order.status, Order.Status.PENDING)
+                self.assertFalse(Ticket.objects.filter(order=order).exists())
+        self.assertEqual(order.payment_status_detail, "paid_amount_mismatch")
+
     @override_settings(STRIPE_WEBHOOK_SECRET="local-signature-test-secret")
     def test_signed_webhook_rejects_invalid_signature_and_fulfills_once(self):
         order = Order.objects.create(
             user=self.user, event=self.event, status=Order.Status.PENDING,
             stripe_checkout_session_id="cs_signed_local",
+            total_usd=self.general_type.price_usd,
         )
         OrderItem.objects.create(
             order=order, event=self.event, item_type=OrderItem.ItemType.TICKET,
@@ -2713,6 +2794,7 @@ class CheckoutFlowTests(TestCase):
                 "id": "cs_signed_local", "object": "checkout.session",
                 "metadata": {"order_id": str(order.pk)},
                 "payment_intent": "pi_signed_local", "payment_status": "paid",
+                "amount_total": int(order.total_usd * 100), "currency": "usd",
             }},
         }, separators=(",", ":")).encode("utf-8")
         timestamp = int(time.time())
@@ -2803,6 +2885,8 @@ class CheckoutFlowTests(TestCase):
                     "id": session_id,
                     "payment_intent": f"pi_{session_id}",
                     "payment_status": "paid",
+                    "amount_total": int(order.total_usd * 100),
+                    "currency": "usd",
                     "metadata": {"order_id": str(order.pk)},
                 }},
             }
@@ -2878,6 +2962,7 @@ class CheckoutFlowTests(TestCase):
             "data": {"object": {
                 "id": FakeSession.id, "payment_intent": "pi_late_paid",
                 "payment_status": "paid",
+                "amount_total": int(first_order.total_usd * 100), "currency": "usd",
                 "metadata": {"order_id": str(first_order.pk)},
             }},
         }
@@ -2955,6 +3040,7 @@ class CheckoutFlowTests(TestCase):
         session = {
             "id": "cs_async_payment", "metadata": {"order_id": str(order.pk)},
             "payment_intent": "pi_async_payment", "payment_status": "unpaid",
+            "amount_total": int(order.total_usd * 100), "currency": "usd",
         }
         mocked_webhook.side_effect = [
             {"type": "checkout.session.completed", "data": {"object": session}},
@@ -3020,6 +3106,7 @@ class CheckoutFlowTests(TestCase):
         order = Order.objects.create(
             user=self.user, event=self.event, status=Order.Status.PENDING,
             stripe_checkout_session_id="cs_partial_delivery",
+            total_usd=self.general_type.price_usd + self.product.price_usd,
         )
         OrderItem.objects.create(
             order=order, event=self.event, item_type=OrderItem.ItemType.TICKET,
@@ -3038,6 +3125,7 @@ class CheckoutFlowTests(TestCase):
             "data": {"object": {
                 "id": "cs_partial_delivery", "metadata": {"order_id": str(order.pk)},
                 "payment_status": "paid", "payment_intent": "pi_partial_delivery",
+                "amount_total": int(order.total_usd * 100), "currency": "usd",
             }},
         }
 
@@ -5820,6 +5908,8 @@ class EventProductPurchaseJourneyTests(TestCase):
                 "id": FakeSession.id,
                 "payment_intent": "pi_test_event_products",
                 "payment_status": "paid",
+                "amount_total": int(order.total_usd * 100),
+                "currency": "usd",
                 "metadata": {"order_id": str(order.pk)},
             }},
         }

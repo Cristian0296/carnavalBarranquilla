@@ -715,7 +715,7 @@ def _reconcile_expired_checkout_reservations(event):
     expired_orders = Order.objects.select_for_update().filter(
         event=event, status=Order.Status.PENDING,
         stock_reserved_until__lte=timezone.now(),
-    ).exclude(payment_status_detail="paid_fulfillment_failed").order_by("id")
+    ).exclude(payment_status_detail__in=("paid_fulfillment_failed", "paid_amount_mismatch")).order_by("id")
     for order in expired_orders:
         _reconcile_expired_checkout_order(order)
 
@@ -3073,7 +3073,7 @@ def checkout_cart(request):
 
                 if Order.objects.filter(
                     user=request.user, event=event, status=Order.Status.PENDING,
-                    payment_status_detail="paid_fulfillment_failed",
+                    payment_status_detail__in=("paid_fulfillment_failed", "paid_amount_mismatch"),
                 ).exists():
                     messages.error(request, "Hay un pago confirmado pendiente de revisión. Contacta al equipo antes de intentar pagar otra vez.")
                     return redirect("cart_detail")
@@ -3158,7 +3158,7 @@ def start_stripe_checkout(request, order_id):
         if order.status != Order.Status.PENDING:
             messages.error(request, "Esta orden ya no está disponible para iniciar pago.")
             return redirect("cart_detail")
-        if order.payment_status_detail == "paid_fulfillment_failed":
+        if order.payment_status_detail in ("paid_fulfillment_failed", "paid_amount_mismatch"):
             messages.error(request, "Este pago ya fue confirmado y requiere revisión manual.")
             return redirect("cart_detail")
         if order.stock_reserved_until and order.stock_reserved_until > timezone.now():
@@ -3320,11 +3320,7 @@ def stripe_webhook(request):
         if order is None:
             return HttpResponse("La orden asociada al webhook no existe.", status=404)
 
-        if (
-            order.stripe_checkout_session_id
-            and session_id
-            and order.stripe_checkout_session_id != session_id
-        ):
+        if not order.stripe_checkout_session_id or order.stripe_checkout_session_id != session_id:
             return HttpResponse("La sesion de Stripe no coincide con la orden.", status=400)
 
         if event_type == "checkout.session.expired":
@@ -3352,6 +3348,20 @@ def stripe_webhook(request):
             order.payment_status_detail = "checkout_completed_pending_payment"
             order.save(update_fields=["payment_status_detail"])
             return JsonResponse({"received": True, "status": "pending_payment"})
+
+        expected_amount = int((order.total_usd * Decimal("100")).quantize(Decimal("1")))
+        if (
+            session.get("amount_total") != expected_amount
+            or str(session.get("currency") or "").lower() != settings.STRIPE_CURRENCY
+        ):
+            order.payment_status_detail = "paid_amount_mismatch"
+            if payment_intent_id:
+                order.stripe_payment_intent_id = payment_intent_id
+            order.save(update_fields=["payment_status_detail", "stripe_payment_intent_id"])
+            return HttpResponse(
+                "El importe o la moneda del pago no coincide con la orden. Requiere revision manual.",
+                status=409,
+            )
 
         try:
             snapshot = _build_fulfillment_snapshot_from_order(order)
