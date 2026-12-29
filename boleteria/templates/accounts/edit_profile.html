@@ -12,6 +12,10 @@
     </div>
     <form class="mt-6 space-y-4" method="post" enctype="multipart/form-data" id="edit-profile-form">
       {% csrf_token %}
+      <p class="rounded-xl bg-blue-50 px-4 py-3 text-sm text-[#0D2A5C]">
+        {% if is_english %}Username shown on the site:{% else %}Usuario que se muestra en el sitio:{% endif %}
+        <strong>{{ user.username }}</strong>
+      </p>
       {% if profile.photo %}
         <div class="rounded-[1.5rem] border border-[#1F5FBF]/12 bg-[#FFF8E8] p-4">
           <p class="text-sm font-medium">{% if is_english %}Current photo:{% else %}Foto actual:{% endif %}</p>
@@ -33,11 +37,6 @@
         {{ form.contact_number.label_tag }}
         {{ form.contact_number }}
         {{ form.contact_number.errors }}
-      </p>
-      <p>
-        {{ form.display_name.label_tag }}
-        {{ form.display_name }}
-        {{ form.display_name.errors }}
       </p>
       <p>
         <label for="{{ form.bio.id_for_label }}">{{ form.bio.label }} <span class="text-slate-500">({% if is_english %}optional{% else %}opcional{% endif %})</span></label>

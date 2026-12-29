@@ -54,7 +54,6 @@
             <tr>
               <th class="px-4 py-3 text-left text-xs font-semibold uppercase tracking-wide text-slate-500">Usuario</th>
               <th class="px-4 py-3 text-left text-xs font-semibold uppercase tracking-wide text-slate-500">Correo</th>
-              <th class="px-4 py-3 text-left text-xs font-semibold uppercase tracking-wide text-slate-500">Nombre visible</th>
               <th class="px-4 py-3 text-left text-xs font-semibold uppercase tracking-wide text-slate-500">Rol</th>
               <th class="px-4 py-3 text-left text-xs font-semibold uppercase tracking-wide text-slate-500">Estado</th>
               <th class="px-4 py-3 text-left text-xs font-semibold uppercase tracking-wide text-slate-500">Acciones</th>
@@ -65,7 +64,6 @@
               <tr>
                 <td class="px-4 py-3">{{ user_obj.username }}</td>
                 <td class="px-4 py-3">{{ user_obj.email }}</td>
-                <td class="px-4 py-3">{{ user_obj.profile.display_name|default:"-" }}</td>
                 <td class="px-4 py-3">
                   {% if user_obj.is_staff %}
                     <span class="inline-flex rounded-full bg-[#0D2A5C]/10 px-3 py-1 text-xs font-semibold text-[#0D2A5C]">Administrador</span>
@@ -87,7 +85,7 @@
                     <a class="link-primary text-sm" href="{% url 'user_tickets_by_user' user_obj.id %}">Ver boletas</a>
                     <a class="link-primary text-sm" href="{% url 'user_ticket_qrs_by_user' user_obj.id %}">Ver QR</a>
                     <a class="link-primary text-sm" href="{% url 'user_products_by_user' user_obj.id %}">Ver productos</a>
-                    {% if is_root_admin or user_obj.id == request.user.id or not user_obj.is_staff and not user_obj.is_superuser %}
+                    {% if is_root_admin or user_obj.id == request.user.id %}
                     <details class="user-actions">
                       <summary class="inline-flex cursor-pointer list-none rounded-full border border-[#1F5FBF]/20 bg-white px-3 py-2 text-sm font-semibold text-[#0D2A5C] shadow-sm hover:bg-slate-50">
                         Acciones
@@ -134,12 +132,6 @@
                               <button class="w-full rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm font-semibold text-emerald-700 hover:bg-emerald-100" type="submit">Desbloquear</button>
                             </form>
                           {% endif %}
-                        {% endif %}
-                        {% if user_obj.id != request.user.id and not user_obj.is_staff or is_root_admin and user_obj.id != request.user.id %}
-                          <form class="js-confirm-delete" data-confirm-message="¿Seguro que deseas eliminar la cuenta de {{ user_obj.username }}?" method="post" action="{% url 'delete_user' user_obj.id %}">
-                            {% csrf_token %}
-                            <button class="w-full rounded-xl border border-red-600 bg-red-600 px-3 py-2 text-sm font-semibold text-white hover:bg-red-700" type="submit">Eliminar</button>
-                          </form>
                         {% endif %}
                       </div>
                     </details>

@@ -101,8 +101,9 @@ class ValidationLogAdmin(admin.ModelAdmin):
 
 @admin.register(Profile)
 class ProfileAdmin(admin.ModelAdmin):
-    list_display = ("id", "user", "display_name")
-    search_fields = ("user__username", "display_name")
+    list_display = ("id", "user")
+    search_fields = ("user__username",)
+    exclude = ("display_name",)
 
 
 @admin.register(Review)

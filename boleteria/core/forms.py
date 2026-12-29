@@ -622,10 +622,9 @@ class ProfileForm(forms.ModelForm):
 
     class Meta:
         model = Profile
-        fields = ["contact_number", "display_name", "bio", "photo"]
+        fields = ["contact_number", "bio", "photo"]
         labels = {
             "contact_number": "Número de contacto (celular o fijo)",
-            "display_name": "Nombre para mostrar",
             "bio": "Descripción de perfil",
             "photo": "Foto de perfil",
         }
@@ -636,11 +635,6 @@ class ProfileForm(forms.ModelForm):
             "El número de contacto es obligatorio.",
             "El número de contacto solo puede contener dígitos.",
         )
-
-    def clean_display_name(self):
-        display_name = (self.cleaned_data.get("display_name") or "").strip()
-        return display_name
-
 
 class ReviewForm(forms.ModelForm):
     def __init__(self, *args, **kwargs):
@@ -667,11 +661,6 @@ class EmailRequiredUserCreationForm(UserCreationForm):
         help_text="",
     )
     email = forms.EmailField(required=True, label="Correo electronico")
-    display_name = forms.CharField(
-        required=True,
-        max_length=120,
-        label="Nombre para mostrar",
-    )
     contact_number = forms.CharField(
         required=True,
         max_length=32,
@@ -699,7 +688,6 @@ class EmailRequiredUserCreationForm(UserCreationForm):
         if _is_english_language():
             self.fields["username"].label = "Username"
             self.fields["email"].label = "Email address"
-            self.fields["display_name"].label = "Display name"
             self.fields["contact_number"].label = "Contact number (mobile or landline)"
             self.fields["password1"].label = "Password"
             self.fields["password1"].help_text = (
@@ -736,14 +724,6 @@ class EmailRequiredUserCreationForm(UserCreationForm):
             else "El numero de contacto solo puede contener digitos.",
         )
 
-    def clean_display_name(self):
-        display_name = (self.cleaned_data.get("display_name") or "").strip()
-        if not display_name:
-            raise forms.ValidationError(
-                "Display name is required." if _is_english_language() else "El nombre para mostrar es obligatorio."
-            )
-        return display_name
-
     def save(self, commit=True):
         user = super().save(commit=commit)
         if not commit:
@@ -751,8 +731,7 @@ class EmailRequiredUserCreationForm(UserCreationForm):
 
         profile, _ = Profile.objects.get_or_create(user=user)
         profile.contact_number = self.cleaned_data["contact_number"]
-        profile.display_name = self.cleaned_data["display_name"]
-        profile.save(update_fields=["contact_number", "display_name"])
+        profile.save(update_fields=["contact_number"])
         return user
 
 
@@ -810,7 +789,7 @@ class EmailVerificationResendForm(forms.Form):
 
 
 class UserEmailUpdateForm(forms.Form):
-    email = forms.EmailField(required=True, label="Correo electronico")
+    email = forms.EmailField(required=True, label="Correo electrónico")
 
     def __init__(self, *args, **kwargs):
         self.user = kwargs.pop("user")

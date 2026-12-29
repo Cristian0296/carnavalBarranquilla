@@ -35,7 +35,7 @@ def _build_line_item(order_item, currency):
     }
 
 
-def create_checkout_session(order, success_url, cancel_url):
+def create_checkout_session(order, success_url, cancel_url, *, expires_at=None):
     if not settings.PAYMENTS_ENABLED:
         raise StripeConfigurationError("Los pagos en linea aun no estan disponibles.")
     if not settings.STRIPE_SECRET_KEY:
@@ -52,7 +52,7 @@ def create_checkout_session(order, success_url, cancel_url):
     if not line_items:
         raise StripeConfigurationError("La orden no tiene items para enviar a Stripe.")
 
-    return stripe.checkout.Session.create(
+    session_options = dict(
         mode="payment",
         line_items=line_items,
         success_url=success_url,
@@ -62,6 +62,17 @@ def create_checkout_session(order, success_url, cancel_url):
             "order_id": str(order.pk),
         },
     )
+    if expires_at is not None:
+        session_options["expires_at"] = int(expires_at.timestamp())
+    return stripe.checkout.Session.create(**session_options)
+
+
+def retrieve_checkout_session(session_id):
+    if not settings.STRIPE_SECRET_KEY:
+        raise StripeConfigurationError("Falta configurar STRIPE_SECRET_KEY.")
+    stripe = _require_stripe_sdk()
+    stripe.api_key = settings.STRIPE_SECRET_KEY
+    return stripe.checkout.Session.retrieve(session_id)
 
 
 def construct_webhook_event(payload, signature_header):

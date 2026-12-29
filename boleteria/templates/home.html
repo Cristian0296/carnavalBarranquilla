@@ -15,7 +15,7 @@
 
         {% if user.is_authenticated %}
           <h1 class="mt-5 max-w-3xl text-3xl font-extrabold leading-tight !text-[#0D2A5C] sm:text-4xl lg:text-5xl">
-            <span class="title-top">{% if is_english %}Hello, {{ home_display_name }}.{% else %}Hola, {{ home_display_name }}.{% endif %}</span>
+            <span class="title-top">{% if is_english %}Hello, {{ home_username }}.{% else %}Hola, {{ home_username }}.{% endif %}</span>
             <span class="title-bottom text-2xl sm:text-3xl lg:text-4xl">
               {% if is_english %}Get ready for an experience full of color, art, and celebration.{% else %}Preparate para vivir una experiencia llena de color, arte y celebracion.{% endif %}
             </span>
@@ -82,7 +82,7 @@
         {% if user.is_authenticated %}
           <div class="mx-auto flex max-w-sm items-center justify-center">
             {% if home_photo_url %}
-              <img class="h-36 w-36 rounded-full border-4 border-[#FF7A00] object-cover shadow-soft sm:h-44 sm:w-44 lg:h-56 lg:w-56" src="{{ home_photo_url }}" alt="Foto de perfil de {{ home_display_name }}">
+              <img class="h-36 w-36 rounded-full border-4 border-[#FF7A00] object-cover shadow-soft sm:h-44 sm:w-44 lg:h-56 lg:w-56" src="{{ home_photo_url }}" alt="Foto de perfil de {{ home_username }}">
             {% else %}
               <div class="flex h-36 w-36 items-center justify-center rounded-full border-4 border-[#FF7A00] bg-white/15 text-base font-semibold text-white sm:h-44 sm:w-44 lg:h-56 lg:w-56">
                 {% if is_english %}No photo{% else %}Sin foto{% endif %}
